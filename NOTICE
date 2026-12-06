@@ -1,0 +1,8 @@
+Oenology builds Wine modules for use with a user-supplied CrossOver Preview app.
+
+The Wine source in wine/ is based on the Wine 11.21 source distributed by
+CodeWeavers for CrossOver Preview 20261111 (27.0.0.41303), with changes from
+crossover+. See wine/AUTHORS, wine/LICENSE, wine/COPYING.LIB and individual
+source files for authorship and license notices.
+
+CrossOver is a trademark of CodeWeavers. Oenology is an independent project.

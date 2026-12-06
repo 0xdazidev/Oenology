@@ -1,0 +1,118 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+root=$(cd "$(dirname "$0")" && pwd -P)
+target="$root/targets/crossover-preview-20261111.json"
+wine_lib=Contents/SharedSupport/CrossOver/lib
+export LC_ALL=C
+
+usage() {
+    cat <<'USAGE'
+Usage:
+  ./oenology build   --app PATH
+  ./oenology install --app PATH [--output PATH | --in-place] [--artifacts DIR]
+  ./oenology restore --app PATH
+
+Install builds the modules unless --artifacts points to a previous build.
+By default it creates a patched copy beside the selected app.
+USAGE
+}
+
+die() {
+    printf 'Oenology: %s\n' "$*" >&2
+    exit 1
+}
+
+value() {
+    /usr/bin/plutil -extract "$1" raw -o - "$2"
+}
+
+manifest() {
+    value "$1" "$target"
+}
+
+read_modules() {
+    local key=$1 count index
+    count=$(manifest "$key")
+    for ((index=0; index<count; index++)); do
+        manifest "$key.$index"
+    done
+}
+
+hash_file() {
+    /usr/bin/shasum -a 256 < "$1" | /usr/bin/awk '{print $1}'
+}
+
+check_app() {
+    local app_to_check=$1 info="$1/Contents/Info.plist"
+    [[ -f $info && -d $app_to_check/$wine_lib/wine/x86_64-unix ]] ||
+        die "CrossOver app not found at $app_to_check"
+    [[ $(value CFBundleIdentifier "$info") == "$(manifest bundle_id)" &&
+       $(value CFBundleShortVersionString "$info") == "$(manifest app_version)" &&
+       $(value CFBundleVersion "$info") == "$(manifest app_build)" ]] ||
+        die "Expected CrossOver Preview $(manifest app_build) at $app_to_check"
+}
+
+case ${1:-} in
+    ''|-h|--help) usage; exit 0 ;;
+    build|install|restore) action=$1; shift ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+app= output= artifacts= in_place=0
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --app|--output|--artifacts)
+            [[ $# -ge 2 && -n $2 ]] || die "Missing value for $1"
+            case $1 in
+                --app) app=$2 ;;
+                --output) output=$2 ;;
+                --artifacts) artifacts=$2 ;;
+            esac
+            shift 2 ;;
+        --in-place) in_place=1; shift ;;
+        *) die "Unknown option $1" ;;
+    esac
+done
+[[ $(/usr/bin/uname -s) == Darwin && $(/usr/sbin/sysctl -n hw.optional.arm64) == 1 ]] ||
+    die "An Apple Silicon Mac is required"
+[[ $app == *.app ]] || die "Specify a CrossOver .app bundle with --app"
+app="$(cd "$(dirname "$app")" && pwd -P)/$(basename "$app")"
+[[ ! -L $app ]] || die "Choose the actual CrossOver app instead of a symbolic link"
+
+source "$root/scripts/install.sh"
+if [[ $action == restore ]]; then
+    [[ -z $output && -z $artifacts && $in_place == 0 ]] || die "Restore takes only --app"
+    if [[ -e $app ]]; then check_app "$app"; fi
+    restore_app
+    exit
+fi
+
+check_app "$app"
+/usr/bin/codesign --verify --deep --strict "$app"
+unix_modules=$(read_modules unix_modules)
+pe_modules=$(read_modules pe_modules)
+llvm_readobj=${LLVM_READOBJ:-$(command -v llvm-readobj || true)}
+llvm_readobj=${llvm_readobj:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
+[[ -x $llvm_readobj ]] || die "Install Homebrew llvm or set LLVM_READOBJ"
+
+if [[ $action == build ]]; then
+    [[ -z $output && -z $artifacts && $in_place == 0 ]] || die "Build takes only --app"
+else
+    prepare_destination
+fi
+
+if [[ -n $artifacts ]]; then
+    artifacts=$(cd "$artifacts" && pwd -P)
+else
+    source "$root/scripts/build.sh"
+    build_modules
+fi
+
+source "$root/scripts/verify.sh"
+verify_modules
+printf 'Verified modules: %s\n' "$artifacts"
+if [[ $action == install ]]; then
+    install_app
+fi

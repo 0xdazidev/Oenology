@@ -1,0 +1,24 @@
+{
+  "bundle_id": "com.codeweavers.CrossOver",
+  "app_version": "20261111",
+  "app_build": "27.0.0.41303",
+  "wine_version": "11.21",
+  "moltenvk_sha256": "051834f8b5b40b00558fbd5e192d21af8998c596b4f2f06dd5f5b2dc1eecc3e3",
+  "unix_modules": [
+    "ntdll/ntdll.so:ntdll.so",
+    "win32u/win32u.so:win32u.so",
+    "winevulkan/winevulkan.so:winevulkan.so",
+    "winemac.drv/winemac.so:winemac.so",
+    "winecoreaudio.drv/winecoreaudio.so:winecoreaudio.so"
+  ],
+  "pe_modules": [
+    "kernel32/x86_64-windows/kernel32.dll:kernel32.dll",
+    "kernelbase/x86_64-windows/kernelbase.dll:kernelbase.dll",
+    "iphlpapi/x86_64-windows/iphlpapi.dll:iphlpapi.dll",
+    "powrprof/x86_64-windows/powrprof.dll:powrprof.dll",
+    "ntoskrnl.exe/x86_64-windows/ntoskrnl.exe:ntoskrnl.exe",
+    "hal/x86_64-windows/hal.dll:hal.dll",
+    "mountmgr.sys/x86_64-windows/mountmgr.sys:mountmgr.sys",
+    "user32/x86_64-windows/user32.dll:user32.dll"
+  ]
+}
