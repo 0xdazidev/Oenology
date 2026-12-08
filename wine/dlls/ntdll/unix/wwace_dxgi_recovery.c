@@ -109,6 +109,7 @@ C_ASSERT( sizeof(wwace_fault_signature) == 35 );
 C_ASSERT( sizeof(wwace_stack_marker) == 11 );
 
 static BOOL wwace_recovery_enabled;
+static BOOL wwace_chain_only;
 static BOOL wwace_warming;
 static int wwace_log_fd = -1;
 static volatile uint64_t wwace_recovery_count;
@@ -116,6 +117,7 @@ static volatile uint32_t wwace_recovery_log_count;
 static volatile uint32_t wwace_desc_log_count;
 static volatile uint32_t wwace_wait_log_count;
 static volatile uint32_t wwace_release_log_count;
+static volatile uint32_t wwace_chain_log_count;
 static struct wwace_identity wwace_identities[WWACE_IDENTITY_SLOTS];
 static _Thread_local int wwace_cycle_identity = -1;
 
@@ -476,6 +478,13 @@ BOOL wwace_try_recover( int signal, siginfo_t *siginfo, void *context )
         !ucontext || !ucontext->uc_mcontext)
         return FALSE;
 
+    if (wwace_chain_only)
+    {
+        if (wwace_claim_log( &wwace_chain_log_count, WWACE_RECOVERY_LOG_LIMIT ))
+            WWACE_LOG("WWACE_CHAIN_ONLY_PASS\n");
+        return FALSE;
+    }
+
     state = &ucontext->uc_mcontext->__ss;
     rip = state->__rip;
     rsp = state->__rsp;
@@ -543,6 +552,7 @@ static void wwace_reset_state(void)
     wwace_desc_log_count = 0;
     wwace_wait_log_count = 0;
     wwace_release_log_count = 0;
+    wwace_chain_log_count = 0;
 }
 
 /* Pre-translate the signal-side path before Wine installs its SIGSEGV handler. */
@@ -587,6 +597,11 @@ void wwace_compat_init( BOOL is_rosetta )
 
     wwace_recovery_enabled = is_rosetta && target &&
                               wwace_default_on( "WWACE_NULL_RECOVERY" );
+    if (wwace_recovery_enabled)
+    {
+        const char *chain = getenv( "WWACE_CHAIN_ONLY" );
+        wwace_chain_only = chain && strcmp( chain, "0" );
+    }
     if (!wwace_recovery_enabled) return;
 
     log_path = getenv( "WWACE_NULL_RECOVERY_LOG" );
@@ -595,6 +610,8 @@ void wwace_compat_init( BOOL is_rosetta )
     WWACE_LOG("WWACE_STAGE21_SOURCE_RUNTIME_LOADED\n");
     wwace_warmup();
     WWACE_LOG("WWACE_STAGE21_SOURCE_RUNTIME_READY\n");
+    if (wwace_chain_only)
+        WWACE_LOG("WWACE_CHAIN_ONLY_ENABLED\n");
 }
 
 #else  /* !__APPLE__ || !__x86_64__ */
