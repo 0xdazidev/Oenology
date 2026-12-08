@@ -478,13 +478,6 @@ BOOL wwace_try_recover( int signal, siginfo_t *siginfo, void *context )
         !ucontext || !ucontext->uc_mcontext)
         return FALSE;
 
-    if (wwace_chain_only)
-    {
-        if (wwace_claim_log( &wwace_chain_log_count, WWACE_RECOVERY_LOG_LIMIT ))
-            WWACE_LOG("WWACE_CHAIN_ONLY_PASS\n");
-        return FALSE;
-    }
-
     state = &ucontext->uc_mcontext->__ss;
     rip = state->__rip;
     rsp = state->__rsp;
@@ -499,6 +492,13 @@ BOOL wwace_try_recover( int signal, siginfo_t *siginfo, void *context )
     if (wwace_safe_read( marker, rsp, sizeof(marker) ) != sizeof(marker) ||
         !wwace_bytes_equal( marker, wwace_stack_marker, sizeof(marker) ))
         return FALSE;
+    if (wwace_chain_only)
+    {
+        /* Stage21 fault confirmed; diagnose only and let Wine handle it. */
+        if (wwace_claim_log( &wwace_chain_log_count, WWACE_RECOVERY_LOG_LIMIT ))
+            WWACE_LOG("WWACE_CHAIN_ONLY_PASS\n");
+        return FALSE;
+    }
     if (!wwace_reserve_identity( rip, rsp, &index, &is_new )) return FALSE;
     if (!wwace_safe_write( rsp + WWACE_STACK_OBJECT_OFFSET,
                             &object_pointer, sizeof(object_pointer) ))
@@ -597,11 +597,6 @@ void wwace_compat_init( BOOL is_rosetta )
 
     wwace_recovery_enabled = is_rosetta && target &&
                               wwace_default_on( "WWACE_NULL_RECOVERY" );
-    if (wwace_recovery_enabled)
-    {
-        const char *chain = getenv( "WWACE_CHAIN_ONLY" );
-        wwace_chain_only = chain && strcmp( chain, "0" );
-    }
     if (!wwace_recovery_enabled) return;
 
     log_path = getenv( "WWACE_NULL_RECOVERY_LOG" );
@@ -610,8 +605,6 @@ void wwace_compat_init( BOOL is_rosetta )
     WWACE_LOG("WWACE_STAGE21_SOURCE_RUNTIME_LOADED\n");
     wwace_warmup();
     WWACE_LOG("WWACE_STAGE21_SOURCE_RUNTIME_READY\n");
-    if (wwace_chain_only)
-        WWACE_LOG("WWACE_CHAIN_ONLY_ENABLED\n");
 }
 
 #else  /* !__APPLE__ || !__x86_64__ */
