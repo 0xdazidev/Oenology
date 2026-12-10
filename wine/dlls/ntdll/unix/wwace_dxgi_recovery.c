@@ -592,19 +592,22 @@ static void wwace_warmup(void)
 
 void wwace_compat_init( BOOL is_rosetta )
 {
-    const char *log_path;
+    const char *chain, *log_path;
     BOOL target = main_wargv && wwace_name_is_client( main_wargv[0] );
 
     wwace_recovery_enabled = is_rosetta && target &&
                               wwace_default_on( "WWACE_NULL_RECOVERY" );
     if (!wwace_recovery_enabled) return;
 
+    chain = getenv( "WWACE_CHAIN_ONLY" );
+    wwace_chain_only = chain && !strcmp( chain, "1" );
     log_path = getenv( "WWACE_NULL_RECOVERY_LOG" );
     if (!log_path || !log_path[0]) log_path = "/tmp/wwace-null-recovery.log";
     wwace_log_fd = open( log_path, O_WRONLY | O_CREAT | O_APPEND, 0600 );
     WWACE_LOG("WWACE_STAGE21_SOURCE_RUNTIME_LOADED\n");
     wwace_warmup();
     WWACE_LOG("WWACE_STAGE21_SOURCE_RUNTIME_READY\n");
+    if (wwace_chain_only) WWACE_LOG("WWACE_CHAIN_ONLY_ENABLED\n");
 }
 
 #else  /* !__APPLE__ || !__x86_64__ */
