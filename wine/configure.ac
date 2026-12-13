@@ -90,6 +90,9 @@ AC_ARG_WITH(system-dllpath,AS_HELP_STRING([--with-system-dllpath=PATH],[load ext
 AC_ARG_WITH(wine-tools,AS_HELP_STRING([--with-wine-tools=DIR],[use Wine tools from directory DIR]))
 AC_ARG_WITH(wine64,    AS_HELP_STRING([--with-wine64=DIR],[use the 64-bit Wine in DIR for a Wow64 build]))
 
+AC_ARG_VAR(CODESIGN_IDENTITY,[Code signing identity to use on ARM64 macOS])
+AC_ARG_VAR(PROVISIONING_PROFILE,[Path to a provisioning profile to use on ARM64 macOS])
+
 AC_CANONICAL_HOST
 AC_SUBST(srcdir)
 
@@ -721,7 +724,6 @@ m4_ifdef([AC_SYS_YEAR2038],
          [test "$ac_cv_sys_file_offset_bits" = 64 && AC_DEFINE(_TIME_BITS,64,[Define to 64 to enable 64-bit time_t])])
 
 AC_CHECK_HEADERS(\
-	IOKit/usb/IOUSBLib.h \
 	OpenCL/opencl.h \
 	arpa/inet.h \
 	arpa/nameser.h \
@@ -773,7 +775,6 @@ AC_CHECK_HEADERS(\
 	sys/cdio.h \
 	sys/epoll.h \
 	sys/event.h \
-	sys/eventfd.h \
 	sys/extattr.h \
 	sys/filio.h \
 	sys/ipc.h \
@@ -962,6 +963,7 @@ AC_SUBST(UNIXDLLFLAGS,"-fPIC")
 AC_SUBST(UNIXLDFLAGS,["-shared -Wl,-Bsymbolic -Wl,-soname,\$(UNIXLIB)"])
 AC_SUBST(TOP_INSTALL_LIB,"")
 AC_SUBST(TOP_INSTALL_DEV,"")
+AC_SUBST(WINELOADER_PROGRAMS,"wine")
 AC_SUBST(WINELOADER_LDFLAGS,"")
 AC_SUBST(WINEPRELOADER_LDFLAGS,"")
 LIBEXT="so"
@@ -989,20 +991,20 @@ case $host_os in
     AC_SUBST(APPKIT_LIBS,"-framework AppKit")
     AC_SUBST(SECURITY_LIBS,"-framework Security -framework CoreFoundation")
     AC_SUBST(SYSTEMCONFIGURATION_LIBS,"-framework SystemConfiguration")
-    AC_LANG_PUSH([Objective C])
-        AC_CHECK_HEADERS(AVFoundation/AVFoundation.h)
-    AC_LANG_POP([Objective C])
 
     WINELOADER_LDFLAGS="-Wl,-sectcreate,__TEXT,__info_plist,loader/wine_info.plist"
 
     case $HOST_ARCH in
       aarch64)
         wine_use_preloader=no
-        dnl PAGEZERO is as large as possible while still leaving a buffer to the dyld shared cache
-        dnl (which currently maps in around 0x18e000000)
-        WINELOADER_LDFLAGS="$WINELOADER_LDFLAGS -Wl,-segalign,0x4000,-pagezero_size,0x170000000"
-        WINELOADER_LDFLAGS="$WINELOADER_LDFLAGS -Wl,-x86_64_layout_emulation"
-        WINELOADER_LDFLAGS="$WINELOADER_LDFLAGS -Wl,-no_fixup_chains"
+        WINELOADER_PROGRAMS="wine.app"
+        AS_VAR_APPEND([WINELOADER_LDFLAGS],[" -Wl,-segalign,0x4000,-pagezero_size,0x200000000"])
+        AS_VAR_APPEND([WINELOADER_LDFLAGS],[" -Wl,-no_fixup_chains"])
+        WINE_TRY_CFLAGS([-Wl,-x86_64_layout_emulation],[AS_VAR_APPEND([WINELOADER_LDFLAGS],[" -Wl,-x86_64_layout_emulation"])])
+        AS_VAR_IF([PROVISIONING_PROFILE],[],[WINE_WARNING([No provisioning profile supplied; Wine will crash on launch on an unmodified macOS system.])])
+        AC_PATH_PROG([CODESIGN],[codesign])
+        CODESIGN_IDENTITY=${CODESIGN_IDENTITY:-"-"}
+        AS_VAR_IF([CODESIGN_IDENTITY],[-],[WINE_WARNING([Using ad-hoc code-signing; Wine will crash on launch on an unmodified macOS system.])])
         ;;
       x86_64)
         WINELOADER_LDFLAGS="$WINELOADER_LDFLAGS -Wl,-segalign,0x1000,-pagezero_size,0x1000"
@@ -1012,7 +1014,6 @@ case $host_os in
             WINELOADER_LDFLAGS="$WINELOADER_LDFLAGS -Wl,-no_pie,-image_base,0x200000000,-no_huge,-no_fixup_chains,-segalign,0x1000,-segaddr,WINE_RESERVE,0x1000"],
            [wine_use_preloader=yes])
         ;;
-      *)    wine_use_preloader=no ;;
     esac
 
     if test "$wine_use_preloader" = "yes"
@@ -1035,13 +1036,6 @@ case $host_os in
     then
         AC_SUBST(OPENCL_LIBS,"-framework OpenCL")
         ac_cv_func_clGetPlatformInfo=yes
-    fi
-    if test "$ac_cv_header_IOKit_usb_IOUSBLib_h" = "yes"
-    then
-        ac_save_LIBS="$LIBS"
-        LIBS="$LIBS $IOKIT_LIBS"
-        AC_CHECK_FUNCS(IOServiceMatching)
-        LIBS="$ac_save_LIBS"
     fi
 
     UNIXLDFLAGS="-dynamiclib -install_name @rpath/\$(UNIXLIB) -Wl,-rpath,@loader_path\/"
@@ -1104,7 +1098,8 @@ case $host_os in
         AS_VAR_APPEND([WINELOADER_LDFLAGS],[" -pie"])
         case $HOST_ARCH in
           i386|arm)
-            AS_VAR_APPEND([WINEPRELOADER_LDFLAGS],[" -static -Wl,-Ttext=0x7d400000"]) ;;
+            AS_VAR_APPEND([WINEPRELOADER_LDFLAGS],[" -static -Wl,-Ttext=0x7d400000"])
+            WINE_TRY_CFLAGS([-Wl,--no-rosegment],[AS_VAR_APPEND([WINEPRELOADER_LDFLAGS],[" -Wl,--no-rosegment"])]) ;;
           *)
             WINE_TRY_CFLAGS([-static-pie],
                             [AS_VAR_APPEND([WINEPRELOADER_LDFLAGS],[" -static-pie"])],
@@ -1117,8 +1112,7 @@ case $host_os in
                   *)
                     AS_VAR_APPEND([WINEPRELOADER_LDFLAGS],[" -static -Wl,-Ttext=0x7d7d00000000"]) ;;
                 esac
-            ])
-            ;;
+                WINE_TRY_CFLAGS([-Wl,--no-rosegment],[AS_VAR_APPEND([WINEPRELOADER_LDFLAGS],[" -Wl,--no-rosegment"])])]) ;;
         esac
         ;;
       *)
@@ -1635,7 +1629,7 @@ then
     WINE_PACKAGE_FLAGS(VA,[libva libva-drm],[-lva-drm -lva],,,
         [AC_CHECK_HEADER([va/va_drm.h],
             [WINE_CHECK_SONAME(va-drm, vaGetDisplayDRM,,[VA_CFLAGS=""])
-             WINE_CHECK_SONAME(va, vaInitialize,,[VA_CFLAGS=""])],
+             WINE_CHECK_SONAME(va, vaExportSurfaceHandle,,[VA_CFLAGS=""])],
             [VA_CFLAGS=""])])
 fi
 WINE_NOTICE_WITH(va,[test "x$ac_cv_lib_soname_va_drm" = x -o "x$ac_cv_lib_soname_va" = x],
@@ -2091,8 +2085,6 @@ fi
 
 dnl **** Platform-specific checks ****
 
-AC_SUBST(WINELOADER_PROGRAMS,"wine")
-
 case $host_os in
   linux*)
     if test $HOST_ARCH != unknown
@@ -2135,7 +2127,6 @@ AC_CHECK_FUNCS(\
 	port_create \
 	posix_fadvise \
 	posix_fallocate \
-	ppoll \
 	prctl \
 	process_vm_readv \
 	process_vm_writev \
@@ -2154,12 +2145,6 @@ dnl Check for clock_gettime which may be in -lrt
 ac_save_LIBS=$LIBS
 AC_SEARCH_LIBS(clock_gettime, rt,
                [AC_DEFINE(HAVE_CLOCK_GETTIME, 1, [Define to 1 if you have the 'clock_gettime' function.])
-                test "$ac_res" = "none required" || AC_SUBST(RT_LIBS,"$ac_res")])
-LIBS=$ac_save_LIBS
-
-ac_save_LIBS=$LIBS
-AC_SEARCH_LIBS(shm_open, rt,
-               [AC_DEFINE(HAVE_SHM_OPEN, 1, [Define to 1 if you have the `shm_open' function.])
                 test "$ac_res" = "none required" || AC_SUBST(RT_LIBS,"$ac_res")])
 LIBS=$ac_save_LIBS
 
@@ -2477,6 +2462,8 @@ WINE_CONFIG_MAKEFILE(dlls/browseui/tests)
 WINE_CONFIG_MAKEFILE(dlls/bthprops.cpl)
 WINE_CONFIG_MAKEFILE(dlls/cabinet)
 WINE_CONFIG_MAKEFILE(dlls/cabinet/tests)
+WINE_CONFIG_MAKEFILE(dlls/capabilityaccessmanagerclient)
+WINE_CONFIG_MAKEFILE(dlls/capabilityaccessmanagerclient/tests)
 WINE_CONFIG_MAKEFILE(dlls/capi2032)
 WINE_CONFIG_MAKEFILE(dlls/cards)
 WINE_CONFIG_MAKEFILE(dlls/cdosys)

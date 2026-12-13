@@ -412,24 +412,23 @@ static void init_paths(void)
 
     if ((build_dir = remove_tail( ntdll_dir, "/dlls/ntdll" )))
     {
+#if defined(__APPLE__) && defined(__aarch64__)
+        wineloader = build_path( build_dir, "loader/wine.app/Contents/MacOS/wine" );
+#else
         wineloader = build_path( build_dir, "loader/wine" );
+#endif
         alt_build_dir = realpath_dirname( build_path( build_dir, "loader-wow64" ));
     }
     else
     {
-        char *p;
-
         if (!(dll_dir = remove_tail( ntdll_dir, get_so_dir(current_machine) ))) dll_dir = ntdll_dir;
         bin_dir = build_relative_path( dll_dir, LIBDIR "/wine", BINDIR );
         data_dir = build_relative_path( dll_dir, LIBDIR "/wine", DATADIR "/wine" );
-        /* CW HACK 27336 */
-        p = build_path( ntdll_dir, "wine.app/Contents/MacOS/wine" );
-        if (access( p, R_OK ))
-        {
-            free( p );
-            p = build_path( ntdll_dir, "wine" );
-        }
-        wineloader = p;
+#if defined(__APPLE__) && defined(__aarch64__)
+        wineloader = build_path( ntdll_dir, "wine.app/Contents/MacOS/wine" );
+#else
+        wineloader = build_path( ntdll_dir, "wine" );
+#endif
     }
 
     set_dll_path();
@@ -722,6 +721,13 @@ static void preloader_exec( char **argv, const char *image_path )
 #endif
     execv( argv[0], argv );
     free( argv[0] );
+#elif defined(__APPLE__) && defined(__aarch64__)
+    posix_spawnattr_t attr;
+    posix_spawnattr_init( &attr );
+    posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC );
+    posix_spawnattr_set_4k_page_size_np( &attr );
+    posix_spawn( NULL, argv[1], NULL, &attr, argv + 1, *_NSGetEnviron() );
+    posix_spawnattr_destroy( &attr );
 #endif
 
 #if defined(__APPLE__) && !defined(HAVE_WINE_PRELOADER)
@@ -1294,7 +1300,7 @@ static void init_non_native_support(void)
                 supports_non_native_code_regions ? (supports_non_native_code_regions() ? "" : " not") : " not" );
     }
     else
-        TRACE( "Loading libd3dshared.dylib failed: %s\n", dlerror() );
+        TRACE( "Loading libd3dshared.dylib failed: %s\n", debugstr_a(dlerror()) );
 }
 
 static NTSTATUS pe_module_loaded( void *args )

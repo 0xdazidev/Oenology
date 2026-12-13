@@ -4,10 +4,12 @@ IMPORTS   = uuid rpcrt4 user32 gdi32 win32u
 DELAYIMPORTS = ole32 shell32 imm32
 UNIX_LIBS    = \
 	-lwin32u \
+	-framework Accelerate \
 	-framework AppKit \
 	-framework Carbon \
 	-framework Foundation \
 	-framework IOKit \
+	-framework IOSurface \
 	-framework Metal \
 	-framework OpenGL \
 	-framework QuartzCore \
@@ -27,7 +29,7 @@ SOURCES = \
 	cocoa_opengl.m \
 	cocoa_status_item.m \
 	cocoa_window.m \
-	d3dmetal.c \
+	d3dmetal.m \
 	d3dmetal_objc.m \
 	display.c \
 	dllmain.c \

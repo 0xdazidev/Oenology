@@ -1933,6 +1933,34 @@ static inline DWORD is_privileged_instr( CONTEXT *context )
 
 
 /***********************************************************************
+ *           handle_syscall_opcode
+ *
+ * Handle syscall or 0x2e opcode.
+ */
+static void handle_syscall_opcode( ucontext_t *sigcontext, struct thread_data *data )
+{
+    extern const void *__wine_syscall_dispatcher_prolog_end_ptr;
+    struct syscall_frame *frame = get_syscall_frame( data );
+
+    TRACE_(seh)( "rax %#lx, rip %#lx.\n", (long)RAX_sig(sigcontext), (long)RIP_sig(sigcontext) );
+
+    frame->rip = RIP_sig(sigcontext) + 0xb;
+    frame->rcx = RIP_sig(sigcontext);
+    frame->eflags = EFL_sig(sigcontext);
+    frame->restore_flags = 0;
+    if (instrumentation_callback) frame->restore_flags |= RESTORE_FLAGS_INSTRUMENTATION;
+    RCX_sig(sigcontext) = (ULONG_PTR)frame;
+    R11_sig(sigcontext) = frame->eflags;
+    if (EFL_sig(sigcontext) & 0x100)
+    {
+        EFL_sig(sigcontext) &= ~0x100;  /* clear single-step flag */
+        frame->restore_flags |= CONTEXT_CONTROL;
+    }
+    RIP_sig(sigcontext) = (ULONG64)__wine_syscall_dispatcher_prolog_end_ptr;
+}
+
+
+/***********************************************************************
  *           handle_interrupt
  *
  * Handle an interrupt.
@@ -1975,6 +2003,17 @@ static inline BOOL handle_interrupt( struct thread_data *data, ucontext_t *sigco
         rec->NumberParameters = 1;
         rec->ExceptionInformation[0] = context->Rax;
         break;
+    case 0x2e:
+        if (CS_sig(sigcontext) != cs64_sel)
+        {
+            rec->ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+            rec->ExceptionAddress = (void *)context->Rip;
+            rec->NumberParameters = 0;
+            break;
+        }
+        RIP_sig(sigcontext) += 2;
+        handle_syscall_opcode( sigcontext, data );
+        return TRUE;
     default:
         return FALSE;
     }
@@ -3036,6 +3075,20 @@ static BOOL is_borderlands4( struct thread_data *data )
     len2 = wcslen( path );
     return (len <= len2 && !wcsicmp( path + len2 - len, exe_name ));
 }
+
+static BOOL is_pga2k25( struct thread_data *data )
+{
+    static const WCHAR exe_name[] = {'P','G','A','T','O','U','R','2','K','2','5','.','e','x','e',0};
+    DWORD len, len2;
+    WCHAR *path;
+
+    if (!data->teb || !data->teb->Peb || !data->teb->Peb->ProcessParameters) return FALSE;
+
+    path = data->teb->Peb->ProcessParameters->ImagePathName.Buffer;
+    len = sizeof(exe_name)/sizeof(exe_name[0]) - 1;
+    len2 = wcslen( path );
+    return (len <= len2 && !wcsicmp( path + len2 - len, exe_name ));
+}
 #endif
 
 #if defined(__APPLE__) || defined(__linux__)
@@ -3047,22 +3100,17 @@ static BOOL is_borderlands4( struct thread_data *data )
  */
 static void sigsys_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
-    extern const void *__wine_syscall_dispatcher_prolog_end_ptr;
     ucontext_t *sigcontext = _sigcontext;
     struct thread_data *data;
-    struct syscall_frame *frame;
 
     if (handle_foreign_thread_signal( signal, siginfo, sigcontext )) return;
     data = init_handler( sigcontext );
-    frame = get_syscall_frame( data );
-
-    TRACE_(seh)("SIGSYS, rax %#lx, rip %#lx.\n", (long)RAX_sig(sigcontext), (long)RIP_sig(sigcontext));
 
 #if defined(__APPLE__) && defined(HAVE_SYS_UTSNAME_H)
-    /* CW Hack 27462. Denuvo in Borderlands 4 (SteamID: 1285190) detects Wine and uses JIT to issue
-     * a Linux __x64_sys_newuname (0x3f) syscall to get the system information even though Wine
-     * might be running on macOS */
-    if (RAX_sig(sigcontext) == 0x3f && is_borderlands4( data ))
+    /* CW Hack 27462 & 27936. Denuvo in Borderlands 4 (SteamID: 1285190) and PGA 2k25 detect Wine
+     * and use JIT to issue a Linux __x64_sys_newuname (0x3f) syscall to get the system information
+     * even though Wine might be running on macOS */
+    if (RAX_sig(sigcontext) == 0x3f && (is_borderlands4( data ) || is_pga2k25( data )))
     {
         struct linux_new_utsname
         {
@@ -3102,19 +3150,7 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     }
 #endif
 
-    frame->rip = RIP_sig(sigcontext) + 0xb;
-    frame->rcx = RIP_sig(sigcontext);
-    frame->eflags = EFL_sig(sigcontext);
-    frame->restore_flags = 0;
-    if (instrumentation_callback) frame->restore_flags |= RESTORE_FLAGS_INSTRUMENTATION;
-    RCX_sig(sigcontext) = (ULONG_PTR)frame;
-    R11_sig(sigcontext) = frame->eflags;
-    if (EFL_sig(sigcontext) & 0x100)
-    {
-        EFL_sig(sigcontext) &= ~0x100;  /* clear single-step flag */
-        frame->restore_flags |= CONTEXT_CONTROL;
-    }
-    RIP_sig(sigcontext) = (ULONG64)__wine_syscall_dispatcher_prolog_end_ptr;
+    handle_syscall_opcode( _sigcontext, data );
 
 #ifdef __APPLE__
     /* CW Hack 24265 */
@@ -3453,6 +3489,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     if ((wow_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
     {
         wow_context->ContextFlags = CONTEXT_I386_ALL;
+        if (user_shared_data->XState.EnabledFeatures) wow_context->ContextFlags |= CONTEXT_I386_XSTATE;
         wow_context->Eax = (ULONG_PTR)entry;
         wow_context->Ebx = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
         wow_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;

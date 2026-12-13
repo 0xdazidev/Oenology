@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 root=$(cd "$(dirname "$0")" && pwd -P)
-target="$root/targets/crossover-preview-20261111.json"
+target="$root/targets/crossover-preview-20261211.json"
 wine_lib=Contents/SharedSupport/CrossOver/lib
 export LC_ALL=C
 

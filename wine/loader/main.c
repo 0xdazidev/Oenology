@@ -42,13 +42,9 @@
 #endif
 
 #ifdef __APPLE__ /* CrossOver Hack 13438 */
-#include <crt_externs.h>
 #include <mach/mach.h>
 #include <mach/vm_map.h>
-#include <mach-o/dyld.h>
-#include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
-#include <spawn.h>
 #endif
 
 #include "main.h"
@@ -59,12 +55,7 @@
  * On x86_64, PAGEZERO is one 4K page and then a zero-fill WINE_RESERVE
  * section is used to reserve the low 8GB of address space.
  *
- * On ARM64, PAGEZERO is used to reserve all the low address space
- * (we can't go up to 8GB though, the dyld shared cache currently loads
- * around 0x18e000000).
- *
- * Both architectures use a zero-fill section for WINE_TOP_DOWN.
- * Note that on ARM64 ASLR will move the start around a bit.
+ * On ARM64, PAGEZERO is used to reserve the low 8GB of address space.
  */
 #ifdef __x86_64__
 __asm__(".zerofill WINE_RESERVE,WINE_RESERVE");
@@ -93,7 +84,7 @@ static void init_reserved_areas(void)
     if (dladdr( __func__, &dli ))
     {
         unsigned long size = 0;
-        getsegmentdata(dli.dli_fbase, "__PAGEZERO", &size);
+        getsegmentdata( dli.dli_fbase, "__PAGEZERO", &size );
         if (size)
             wine_main_preload_info[0].size = size - (intptr_t)wine_main_preload_info[0].addr;
     }
@@ -190,12 +181,14 @@ static void *try_dlopen( const char *argv0 )
 
     if ((p = remove_tail( dir, "/loader" )))
         path = build_path( p, "dlls/ntdll/ntdll.so" );
-    else if ((p = remove_tail( dir, "/wine.app/Contents/MacOS" ))) /* CW HACK 27336 */
+#if defined(__APPLE__) && defined(__aarch64__)
+    else if ((p = remove_tail( dir, "/wine.app/Contents/MacOS" )))
         path = build_path( p, "ntdll.so" );
+#endif
     else
         path = build_path( dir, "ntdll.so" );
 
-    handle = dlopen( path, RTLD_NOW );
+    handle = dlopen( path, RTLD_NOW | RTLD_NODELETE );
     free( p );
     free( dir );
     free( path );
@@ -230,6 +223,12 @@ static void apple_override_bundle_name( int argc, char *argv[] )
     vm_address_t start, end;
     const char* new_bundle_name = getenv("WINEPRELOADERAPPNAME");
     size_t new_bundle_name_len;
+
+    /* The vm_protect() call crashes when run with 16k pages (for unknown reasons),
+     * but Wine never runs in that mode anyway.
+     */
+    if (getpagesize() != 4096)
+        return;
 
     unsetenv("WINEPRELOADERAPPNAME");
 
@@ -300,20 +299,6 @@ static void apple_override_bundle_name( int argc, char *argv[] )
 int main( int argc, char *argv[] )
 {
     void *handle;
-
-#if defined(__APPLE__) && defined(__arm64__)
-    if (sysconf(_SC_PAGESIZE) == 16384)
-    {
-        // Re-exec in 4k page mode
-        posix_spawnattr_t attr;
-
-        posix_spawnattr_init(&attr);
-        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC);
-        posix_spawnattr_set_4k_page_size_np(&attr);
-
-        posix_spawn(NULL, argv[0], NULL, &attr, argv, *_NSGetEnviron());
-    }
-#endif
 
     init_reserved_areas();
 

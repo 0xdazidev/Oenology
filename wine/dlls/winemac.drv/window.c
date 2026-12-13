@@ -39,29 +39,6 @@ static CFMutableDictionaryRef win_datas;
 static unsigned int activate_on_focus_time;
 
 
-/* CrossOver Hack #16933 */
-static BOOL is_main_quicken_window(HWND hwnd)
-{
-    static const WCHAR qw_exeW[] = {'q','w','.','e','x','e',0};
-    static const WCHAR qframeW[] = {'Q','F','R','A','M','E',0};
-    static int is_qw_exe = -1;
-    WCHAR class[32];
-    UNICODE_STRING name = { .Buffer = class, .MaximumLength = sizeof(class) };
-
-    if (is_qw_exe == -1)
-    {
-        WCHAR *name = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
-        WCHAR *module_exe = wcsrchr(name, '\\');
-        module_exe = module_exe ? module_exe + 1 : name;
-
-        is_qw_exe = !wcsicmp(module_exe, qw_exeW);
-    }
-
-    if (!is_qw_exe || !NtUserGetClassName(hwnd, FALSE, &name))
-        return FALSE;
-
-    return !wcscmp(class, qframeW);
-}
 
 
 /* per-monitor DPI aware NtUserSetWindowPos call */
@@ -112,13 +89,6 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
 
     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
-
-    /* CrossOver Hack #16933 */
-    if (is_main_quicken_window(data->hwnd))
-    {
-        wf.resizable = TRUE;
-        return wf;
-    }
 
     return get_window_features_for_style(style, ex_style, data->shaped);
 }
@@ -1091,6 +1061,39 @@ static LRESULT move_window(HWND hwnd, WPARAM wparam)
 
 
 /***********************************************************************
+ *              perform_inactive_window_command
+ */
+static void perform_inactive_window_command(HWND hwnd, WORD command, WORD hittest)
+{
+    LRESULT ma;
+
+    TRACE("win %p command 0x%04x hittest 0x%04x\n", hwnd, command, hittest);
+
+    ma = send_message(hwnd, WM_MOUSEACTIVATE, (WPARAM)NtUserGetAncestor(hwnd, GA_ROOT),
+                      MAKELPARAM(hittest, WM_NCLBUTTONDOWN));
+    switch (ma)
+    {
+        case MA_NOACTIVATEANDEAT:
+        case MA_ACTIVATEANDEAT:
+            TRACE("not changing win %p mouse-activate result %ld\n", hwnd, ma);
+            return;
+        case MA_NOACTIVATE:
+            break;
+        case MA_ACTIVATE:
+        case 0:
+            NtUserSetActiveWindow(hwnd);
+            break;
+        default:
+            WARN("unknown WM_MOUSEACTIVATE code %ld\n", ma);
+            break;
+    }
+
+    TRACE("changing win %p\n", hwnd);
+    NtUserPostMessage(hwnd, WM_SYSCOMMAND, command, 0);
+}
+
+
+/***********************************************************************
  *              perform_window_command
  */
 static void perform_window_command(HWND hwnd, unsigned int style_any, unsigned int style_none, WORD command, WORD hittest)
@@ -1107,26 +1110,10 @@ static void perform_window_command(HWND hwnd, unsigned int style_any, unsigned i
         return;
     }
 
-    if (get_active_window() != hwnd)
+    if (get_active_window(NtUserGetWindowThread(hwnd, NULL)) != hwnd)
     {
-        LRESULT ma = send_message(hwnd, WM_MOUSEACTIVATE, (WPARAM)NtUserGetAncestor(hwnd, GA_ROOT),
-                                  MAKELPARAM(hittest, WM_NCLBUTTONDOWN));
-        switch (ma)
-        {
-            case MA_NOACTIVATEANDEAT:
-            case MA_ACTIVATEANDEAT:
-                TRACE("not changing win %p mouse-activate result %ld\n", hwnd, ma);
-                return;
-            case MA_NOACTIVATE:
-                break;
-            case MA_ACTIVATE:
-            case 0:
-                NtUserSetActiveWindow(hwnd);
-                break;
-            default:
-                WARN("unknown WM_MOUSEACTIVATE code %ld\n", ma);
-                break;
-        }
+        NtUserPostMessage(hwnd, WM_MACDRV_INACTIVE_WINDOW_COMMAND, command, hittest);
+        return;
     }
 
     TRACE("changing win %p\n", hwnd);
@@ -1626,6 +1613,9 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         activate_on_following_focus();
         TRACE("WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS time %u\n", activate_on_focus_time);
         return 0;
+    case WM_MACDRV_INACTIVE_WINDOW_COMMAND:
+        perform_inactive_window_command(hwnd, wp, lp);
+        return 0;
     case WM_MACDRV_CREATE_REMOTE_LAYER:
         if ((data = get_win_data(hwnd)))
         {
@@ -1687,9 +1677,6 @@ BOOL macdrv_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const stru
 BOOL macdrv_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask)
 {
     struct macdrv_window_features wf = get_window_features_for_style(style, ex_style, FALSE);
-
-    /* CW HACK 16933: No Cocoa window decorations for the Quicken main window. */
-    if (is_main_quicken_window(hwnd)) return FALSE;
 
     *style_mask = *ex_style_mask = 0;
     if (wf.title_bar)
@@ -1870,75 +1857,48 @@ void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event)
 
 /***********************************************************************
  *              macdrv_window_got_focus
- *
- * Handler for WINDOW_GOT_FOCUS events.
  */
-void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
+bool macdrv_window_got_focus(HWND hwnd)
 {
     unsigned int style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
 
-    if (!hwnd) return;
+    if (!hwnd) return false;
 
-    TRACE("win %p/%p serial %lu enabled %d visible %d style %08x focus %p active %p fg %p\n",
-          hwnd, event->window, event->window_got_focus.serial, NtUserIsWindowEnabled(hwnd),
-          NtUserIsWindowVisible(hwnd), style, get_focus(), get_active_window(), NtUserGetForegroundWindow());
+    TRACE("win %p enabled %d visible %d style %08x fg %p\n",
+          hwnd, NtUserIsWindowEnabled(hwnd), NtUserIsWindowVisible(hwnd), style,
+          NtUserGetForegroundWindow());
 
-    if (can_window_become_foreground(hwnd) && !(style & WS_MINIMIZE))
+    if (!can_window_become_foreground(hwnd))
+    {
+        TRACE("win %p rejecting focus\n", hwnd);
+        return false;
+    }
+
+    if (!(style & WS_MINIMIZE))
     {
         TRACE("setting foreground window to %p\n", hwnd);
         NtUserSetForegroundWindowInternal(hwnd);
-        return;
     }
 
-    TRACE("win %p/%p rejecting focus\n", hwnd, event->window);
-    macdrv_window_rejected_focus(event);
+    return true;
 }
 
 
 /***********************************************************************
  *              macdrv_window_lost_focus
- *
- * Handler for WINDOW_LOST_FOCUS events.
  */
-void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event)
+void macdrv_window_lost_focus(HWND hwnd)
 {
+    HWND foreground = NtUserGetForegroundWindow();
+    unsigned int style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+
     if (!hwnd) return;
 
-    TRACE("win %p/%p fg %p\n", hwnd, event->window, NtUserGetForegroundWindow());
+    TRACE("win %p style %08x fg %p\n", hwnd, style, foreground);
 
-    if (hwnd == NtUserGetForegroundWindow())
+    if (hwnd == foreground && (style & (WS_VISIBLE | WS_MINIMIZE)) == WS_VISIBLE)
     {
-        send_message(hwnd, WM_CANCELMODE, 0, 0);
-        if (hwnd == NtUserGetForegroundWindow())
-            NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
-    }
-}
-
-
-/***********************************************************************
- *              macdrv_app_activated
- *
- * Handler for APP_ACTIVATED events.
- */
-void macdrv_app_activated(void)
-{
-    TRACE("\n");
-    macdrv_UpdateClipboard();
-}
-
-
-/***********************************************************************
- *              macdrv_app_deactivated
- *
- * Handler for APP_DEACTIVATED events.
- */
-void macdrv_app_deactivated(void)
-{
-    NtUserClipCursor(NULL);
-
-    if (get_active_window() == NtUserGetForegroundWindow())
-    {
-        TRACE("setting fg to desktop\n");
+        send_notify_message(hwnd, WM_CANCELMODE, 0, 0);
         NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
     }
 }
@@ -1947,7 +1907,7 @@ void macdrv_app_deactivated(void)
 /***********************************************************************
  *              macdrv_window_maximize_requested
  *
- * Handler for WINDOW_MAXIMIZE_REQUESTED events.
+ * Handle a maximize request from Cocoa.
  */
 void macdrv_window_maximize_requested(HWND hwnd)
 {
@@ -1958,26 +1918,11 @@ void macdrv_window_maximize_requested(HWND hwnd)
 /***********************************************************************
  *              macdrv_window_minimize_requested
  *
- * Handler for WINDOW_MINIMIZE_REQUESTED events.
+ * Handle a minimize request from Cocoa.
  */
 void macdrv_window_minimize_requested(HWND hwnd)
 {
     perform_window_command(hwnd, WS_MINIMIZEBOX, WS_MINIMIZE, SC_MINIMIZE, HTMINBUTTON);
-}
-
-
-/***********************************************************************
- *              macdrv_window_did_minimize
- *
- * Handler for WINDOW_DID_MINIMIZE events.
- */
-void macdrv_window_did_minimize(HWND hwnd)
-{
-    TRACE("win %p\n", hwnd);
-
-    /* If all our windows are minimized, disable cursor clipping. */
-    if (!macdrv_is_any_wine_window_visible())
-        NtUserClipCursor(NULL);
 }
 
 
@@ -2003,6 +1948,8 @@ void macdrv_window_did_unminimize(HWND hwnd)
     {
         TRACE("restoring win %p/%p\n", hwnd, data->cocoa_window);
         release_win_data(data);
+        if (can_window_become_foreground(hwnd))
+            NtUserSetForegroundWindowInternal(hwnd);
         NtUserSetActiveWindow(hwnd);
         send_message(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
         return;

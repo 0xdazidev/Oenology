@@ -525,10 +525,10 @@ static int utf8_wcstombs( const WCHAR *src, int srclen, char *dst, int dstlen )
 
 static void log_process_event( struct process *process, const char *fmt, ... )
 {
+    extern int get_exe_nt_name( struct process *process, struct unicode_str *name );
     static unsigned int bottle_inode = 0;
     const char *name = getenv( "CX_WINE_USAGE_LOGFILE" );
     const char *appid = getenv( "CX_BOTTLE_CREATOR_APPID" );
-    struct memory_view *exe;
     struct unicode_str nt_name;
     char *ptr, *buffer, prefix[128], bottleid[12];
     int fd, len1, len2, len3, len4;
@@ -540,8 +540,7 @@ static void log_process_event( struct process *process, const char *fmt, ... )
 
     if ((fd = open( name, O_WRONLY | O_APPEND | O_CREAT, 0600 )) == -1) return;
 
-    if (!(exe = get_exe_view( process )) || !get_view_nt_name( exe, &nt_name ))
-        goto done;
+    if (!get_exe_nt_name( process, &nt_name )) goto done;
 
     if (!bottle_inode)
     {
@@ -795,6 +794,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->rawinput_device_count = 0;
     process->rawinput_mouse  = NULL;
     process->rawinput_kbd    = NULL;
+    process->views_tree.root = NULL;
     memset( &process->image_info, 0, sizeof(process->image_info) );
     list_init( &process->rawinput_entry );
     list_init( &process->kernel_object );

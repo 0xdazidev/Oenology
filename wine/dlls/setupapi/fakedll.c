@@ -260,6 +260,15 @@ done:
     return ret;
 }
 
+#if defined __aarch64__
+static BOOL wcsendswith( const WCHAR *str, const WCHAR *end )
+{
+    size_t l = wcslen( str );
+    size_t m = wcslen( end );
+    return l >= m && !wcscmp( str + l - m, end );
+}
+#endif
+
 /* build a complete fake dll from scratch */
 static BOOL build_fake_dll( HANDLE file, const WCHAR *name )
 {
@@ -294,7 +303,13 @@ static BOOL build_fake_dll( HANDLE file, const WCHAR *name )
 #if defined __x86_64__
     nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
 #elif defined __aarch64__
-    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_ARM64;
+    /* CW HACK 22435: create x86_64 fake DLLs for D3DMetal's DLSS DLLs */
+    if (wcsendswith( name, L"atidxx64.dll" ) ||
+        wcsendswith( name, L"nvapi64.dll" ) ||
+        wcsendswith( name, L"nvngx.dll" ))
+        nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    else
+        nt->FileHeader.Machine = IMAGE_FILE_MACHINE_ARM64;
 #elif defined __arm__
     nt->FileHeader.Machine = IMAGE_FILE_MACHINE_ARMNT;
 #else

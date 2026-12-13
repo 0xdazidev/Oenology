@@ -1,6 +1,6 @@
 # Oenology
 
-Oenology 为 macOS 上的 CrossOver 从源码构建并安装带兼容性修复的 Wine 模块。当前支持 Apple Silicon + Rosetta 2 和 CrossOver Preview **27.0.0.41303**。
+Oenology 为 macOS 上的 CrossOver 从源码构建并安装带兼容性修复的 Wine 模块。当前支持 Apple Silicon + Rosetta 2 和 CrossOver Preview **27.0.0.41428**（20261211，Wine 11.23）。
 
 ## 使用
 

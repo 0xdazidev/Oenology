@@ -24,13 +24,13 @@
 
 #include "config.h"
 
-#ifdef HAVE_AVFOUNDATION_AVFOUNDATION_H
+#ifdef __APPLE__
 #import <AVFoundation/AVFoundation.h>
 #endif
 
 #include "coreaudio_cocoa.h"
 
-#ifdef HAVE_AVFOUNDATION_AVFOUNDATION_H
+#ifdef __APPLE__
 
 #if !defined(MAC_OS_X_VERSION_10_14) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_X_VERSION_10_14
 

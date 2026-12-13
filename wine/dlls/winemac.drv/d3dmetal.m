@@ -23,12 +23,9 @@
 #endif
 
 #include "config.h"
-
-#include "ntstatus.h"
-#define WIN32_NO_STATUS
 #include "macdrv.h"
-#include "shellapi.h"
-#include "wine/server.h"
+
+#import <Metal/Metal.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv_d3dmtl);
 
@@ -36,13 +33,13 @@ typedef LONG LSTATUS;
 
 struct macdrv_functions_t
 {
-    void (*macdrv_init_display_devices)(BOOL);
+    void (*macdrv_init_display_devices)(WINBOOL);
     struct d3dmetal_macdrv_win_data* (*get_win_data)(HWND hwnd);
     void (*release_win_data)(struct d3dmetal_macdrv_win_data *data);
-    WineWindow *(*macdrv_get_cocoa_window)(HWND hwnd, BOOL require_on_screen);
-    MTLDevice_id (*macdrv_create_metal_device)(void);
-    void (*macdrv_release_metal_device)(MTLDevice_id d);
-    WineMetalView *(*macdrv_view_create_metal_view)(WineContentView *v, MTLDevice_id d);
+    WineWindow *(*macdrv_get_cocoa_window)(HWND hwnd, WINBOOL require_on_screen);
+    id<MTLDevice> (*macdrv_create_metal_device)(void);
+    void (*macdrv_release_metal_device)(id<MTLDevice> d);
+    WineMetalView *(*macdrv_view_create_metal_view)(WineContentView *v, id<MTLDevice> d);
     CAMetalLayer *(*macdrv_view_get_metal_layer)(WineMetalView *v);
     void (*macdrv_view_release_metal_view)(WineMetalView *v);
     void (*on_main_thread)(dispatch_block_t b);
@@ -51,13 +48,13 @@ struct macdrv_functions_t
     LSTATUS(WINAPI*RegOpenKeyExA)(HKEY, LPCSTR, DWORD, DWORD, HKEY*);
     LSTATUS(WINAPI*RegCreateKeyExA)(HKEY, LPCSTR, DWORD, LPSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, HKEY*, LPDWORD);
     LSTATUS(WINAPI*RegCloseKey)(HKEY);
-    BOOL(WINAPI*EnumDisplayMonitors)(HDC,LPRECT,MONITORENUMPROC,LPARAM);
-    BOOL(WINAPI*GetMonitorInfoA)(HMONITOR,LPMONITORINFO);
-    BOOL(WINAPI*AdjustWindowRectEx)(LPRECT,DWORD,BOOL,DWORD);
+    WINBOOL(WINAPI*EnumDisplayMonitors)(HDC,LPRECT,MONITORENUMPROC,LPARAM);
+    WINBOOL(WINAPI*GetMonitorInfoA)(HMONITOR,LPMONITORINFO);
+    WINBOOL(WINAPI*AdjustWindowRectEx)(LPRECT,DWORD,WINBOOL,DWORD);
     LONG_PTR(WINAPI*GetWindowLongPtrW)(HWND,int);
-    BOOL(WINAPI*GetWindowRect)(HWND,LPRECT);
-    BOOL(WINAPI*MoveWindow)(HWND,int,int,int,int,BOOL);
-    BOOL(WINAPI*SetWindowPos)(HWND,HWND,int,int,int,int,UINT);
+    WINBOOL(WINAPI*GetWindowRect)(HWND,LPRECT);
+    WINBOOL(WINAPI*MoveWindow)(HWND,int,int,int,int,WINBOOL);
+    WINBOOL(WINAPI*SetWindowPos)(HWND,HWND,int,int,int,int,UINT);
     INT(WINAPI*GetSystemMetrics)(INT);
     LONG_PTR(WINAPI*SetWindowLongPtrW)(HWND,INT,LONG_PTR);
 };
@@ -89,7 +86,7 @@ C_ASSERT(sizeof(struct d3dmetal_macdrv_win_data) == 120);
 
 static void cf_client_surface_release(CFAllocatorRef allocator, const void *client_surface);
 
-static void my_macdrv_init_display_devices(BOOL p1)
+static void my_macdrv_init_display_devices(WINBOOL p1)
 {
     TRACE("macdrv_init_display_devices %d - no-op\n", p1);
 }
@@ -152,25 +149,31 @@ static void my_release_win_data(struct d3dmetal_macdrv_win_data *data)
     free(data);
 }
 
-static WineWindow *my_macdrv_get_cocoa_window(HWND hwnd, BOOL require_on_screen)
+static WineWindow *my_macdrv_get_cocoa_window(HWND hwnd, WINBOOL require_on_screen)
 {
     TRACE("macdrv_get_cocoa_window %p %d\n", hwnd, require_on_screen);
     return macdrv_get_cocoa_window(hwnd, require_on_screen);
 }
 
-static MTLDevice_id my_macdrv_create_metal_device(void)
+static id<MTLDevice> my_macdrv_create_metal_device(void)
+{
+@autoreleasepool
 {
     TRACE("macdrv_create_metal_device\n");
-    return macdrv_create_metal_device();
+    return MTLCreateSystemDefaultDevice();
+}
 }
 
-static void my_macdrv_release_metal_device(MTLDevice_id d)
+static void my_macdrv_release_metal_device(id<MTLDevice> d)
+{
+@autoreleasepool
 {
     TRACE("macdrv_release_metal_device %p\n", d);
-    macdrv_release_metal_device(d);
+    [d release];
+}
 }
 
-static WineMetalView *my_macdrv_view_create_metal_view(WineContentView *v, MTLDevice_id d)
+static WineMetalView *my_macdrv_view_create_metal_view(WineContentView *v, id<MTLDevice> d)
 {
     TRACE("macdrv_view_create_metal_view %p %p\n", v, d);
     return macdrv_view_create_metal_view(v, d);
@@ -224,19 +227,19 @@ static LSTATUS WINAPI my_RegCloseKey(HKEY hkey)
     return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
-static BOOL WINAPI my_EnumDisplayMonitors(HDC h, LPRECT p2, MONITORENUMPROC p3, LPARAM p4)
+static WINBOOL WINAPI my_EnumDisplayMonitors(HDC h, LPRECT p2, MONITORENUMPROC p3, LPARAM p4)
 {
     FIXME("EnumDisplayMonitors %p %p %p %ld - unimplemented\n", h, p2, p3, p4);
     return 0;
 }
 
-static BOOL WINAPI my_GetMonitorInfoA(HMONITOR monitor, LPMONITORINFO info)
+static WINBOOL WINAPI my_GetMonitorInfoA(HMONITOR monitor, LPMONITORINFO info)
 {
     FIXME("GetMonitorInfoA %p %p - unimplemented\n", monitor, info);
     return 0;
 }
 
-static BOOL WINAPI my_AdjustWindowRectEx(LPRECT p1,DWORD p2,BOOL p3,DWORD p4)
+static WINBOOL WINAPI my_AdjustWindowRectEx(LPRECT p1,DWORD p2,WINBOOL p3,DWORD p4)
 {
     FIXME("AdjustWindowRectEx %p %u %d %u - unimplemented\n", p1, p2, p3, p4);
     return 0;
@@ -248,19 +251,19 @@ static LONG_PTR WINAPI my_GetWindowLongPtrW(HWND h,int nIndex)
     return 0;
 }
 
-static BOOL WINAPI my_GetWindowRect(HWND h, LPRECT rect)
+static WINBOOL WINAPI my_GetWindowRect(HWND h, LPRECT rect)
 {
     FIXME("GetWindowRect %p %p - unimplemented\n", h, rect);
     return 0;
 }
 
-static BOOL WINAPI my_MoveWindow(HWND h, int X,int Y,int nWidth,int nHeight,BOOL bRepaint)
+static WINBOOL WINAPI my_MoveWindow(HWND h, int X,int Y,int nWidth,int nHeight,WINBOOL bRepaint)
 {
     FIXME("MoveWindow %p %d %d %d %d %d - unimplemented\n", h, X, Y, nWidth, nHeight, bRepaint);
     return 0;
 }
 
-static BOOL WINAPI my_SetWindowPos(HWND h,HWND h2,int x,int y,int cx,int cy,UINT flags)
+static WINBOOL WINAPI my_SetWindowPos(HWND h,HWND h2,int x,int y,int cx,int cy,UINT flags)
 {
     FIXME("SetWindowPos %p %p %d %d %d %d %u - unimplemented\n", h, h2, x, y, cx, cy, flags);
     return 0;

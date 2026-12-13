@@ -104,13 +104,6 @@ BOOL WINAPI GetUserNameW( LPWSTR name, LPDWORD size )
             return FALSE;
     }
 
-    /* CrossOver Hack 12735: Use a consistent username */
-    if (!getenv( "CX_REPORT_REAL_USERNAME" ))
-    {
-        wcscpy( buffer, L"crossover" );
-        buffer_size = wcslen( buffer );
-    }
-
     /* buffer_size from GetComputerNameW()/LookupAccountSidW() doesn't include the terminating NUL
      * character on success */
     buffer_size += 1;

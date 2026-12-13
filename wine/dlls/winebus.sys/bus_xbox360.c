@@ -26,7 +26,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 
-#if defined(HAVE_IOKIT_USB_IOUSBLIB_H)
+#ifdef __APPLE__
 #define DWORD UInt32
 #define LPDWORD UInt32*
 #define LONG SInt32
@@ -82,7 +82,7 @@
 #undef LPLONG
 #undef E_PENDING
 #undef PAGE_SHIFT
-#endif /* HAVE_IOKIT_USB_IOUSBLIB_H */
+#endif /* __APPLE__ */
 
 #include <pthread.h>
 #include <sys/utsname.h>
@@ -100,7 +100,7 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(hid);
 
-#ifdef HAVE_IOSERVICEMATCHING
+#ifdef __APPLE__
 
 static pthread_mutex_t xbox_cs = PTHREAD_MUTEX_INITIALIZER;
 
@@ -714,4 +714,4 @@ NTSTATUS xbox_bus_stop(void *args)
     return STATUS_NOT_IMPLEMENTED;
 }
 
-#endif /* HAVE_IOSERVICEMATCHING */
+#endif /* __APPLE__ */

@@ -222,11 +222,6 @@ C_ASSERT( sizeof( struct syscall_frame ) == 0x330 );
 #define ESR_ELx_ISS_DFSC(esr)           ((esr) & 0x3f)
 #define ESR_ELx_ISS_DFSC_ALIGN_FAULT    0x21
 
-/* Preserve all CPSR bits not covered by user context in signal handlers.
- * Additionally, preserve the host SSBS bit, which is allowed to be set on
- * Windows, but is volatile and restored on kernel transition anyway. */
-static const ULONG cpsr_host_mask = ~cpsr_user_mask | 0x1000;
-
 /***********************************************************************
  *           context_init_empty_xstate
  *
@@ -316,11 +311,9 @@ static void restore_fpu( const CONTEXT *context, ucontext_t *sigcontext )
 /***********************************************************************
  *           init_handler
  */
-static inline struct thread_data *init_handler( void *_sigcontext )
+static inline struct thread_data *init_handler( ucontext_t *sigcontext )
 {
 #ifdef __APPLE__
-    ucontext_t *sigcontext = _sigcontext;
-
     /* If enabled, disable the custom x18 ABI and set the low bit of uc_link for later reference. */
     if (os_custom_x18_abi_enabled())
     {
@@ -328,7 +321,6 @@ static inline struct thread_data *init_handler( void *_sigcontext )
         sigcontext->uc_link = (void *)((uintptr_t)sigcontext->uc_link | 0x1);
     }
 #endif
-
     return get_thread_data();
 }
 
@@ -403,7 +395,7 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
 
     FP_sig(sigcontext)     = context->Fp;   /* Frame pointer */
     LR_sig(sigcontext)     = context->Lr;   /* Link register */
-    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & cpsr_host_mask) | (context->Cpsr & ~cpsr_host_mask);
+    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & ~cpsr_user_mask) | (context->Cpsr & cpsr_user_mask);
     for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = context->X[i];
     restore_fpu( context, sigcontext );
     leave_handler( data, sigcontext );
@@ -494,11 +486,15 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
         if (is_emulated_code( frame->pc )) flags |= RESTORE_FLAGS_EMULATION;
         else frame->restore_flags &= ~RESTORE_FLAGS_EMULATION;
     }
-    if (flags & CONTEXT_FLOATING_POINT)
+    if (flags & (CONTEXT_FLOATING_POINT | CONTEXT_ARM64_FLOATING_POINT_LOW))
     {
         frame->fpcr = context->Fpcr;
         frame->fpsr = context->Fpsr;
-        memcpy( frame->v, context->V, sizeof(frame->v) );
+        memcpy( frame->v, context->V, 16 * sizeof(frame->v[0]) );
+    }
+    if (flags & (CONTEXT_FLOATING_POINT | CONTEXT_ARM64_FLOATING_POINT_HIGH))
+    {
+        memcpy( &frame->v[16], &context->V[16], 16 * sizeof(frame->v[0]) );
     }
     if (flags & CONTEXT_ARM64_X18)
     {
@@ -544,12 +540,17 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
         context->Cpsr = frame->cpsr;
         context->ContextFlags |= CONTEXT_CONTROL;
     }
-    if (needed_flags & CONTEXT_FLOATING_POINT)
+    if (needed_flags & (CONTEXT_FLOATING_POINT | CONTEXT_ARM64_FLOATING_POINT_LOW))
     {
         context->Fpcr = frame->fpcr;
         context->Fpsr = frame->fpsr;
-        memcpy( context->V, frame->v, sizeof(context->V) );
-        context->ContextFlags |= CONTEXT_FLOATING_POINT;
+        memcpy( context->V, frame->v, 16 * sizeof(context->V[0]) );
+        context->ContextFlags |= CONTEXT_ARM64 | (needed_flags & (CONTEXT_FLOATING_POINT | CONTEXT_ARM64_FLOATING_POINT_LOW));
+    }
+    if (needed_flags & (CONTEXT_FLOATING_POINT | CONTEXT_ARM64_FLOATING_POINT_HIGH))
+    {
+        memcpy( &context->V[16], &frame->v[16], 16 * sizeof(frame->v[0]) );
+        context->ContextFlags |= CONTEXT_ARM64 | (needed_flags & CONTEXT_ARM64_FLOATING_POINT_HIGH);
     }
     if (needed_flags & CONTEXT_ARM64_X18)
     {
@@ -640,7 +641,20 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
         {
             memcpy( &wow_frame->FloatSave, &context->FloatSave, sizeof(context->FloatSave) );
         }
-        /* FIXME: CONTEXT_I386_XSTATE */
+        if (flags & CONTEXT_I386_XSTATE)
+        {
+            CONTEXT_EX *xctx = (CONTEXT_EX *)(context + 1);
+            CONTEXT_EX *wow_xctx = (CONTEXT_EX *)(wow_frame + 1);
+            XSTATE *xs = (XSTATE *)((char *)xctx + xctx->XState.Offset);
+            XSTATE *wow_xs = (XSTATE *)((char *)wow_xctx + wow_xctx->XState.Offset);
+
+            if (xs->Mask & XSTATE_MASK_AVX)
+            {
+                wow_xs->Mask = XSTATE_MASK_AVX;
+                wow_xs->YmmContext = xs->YmmContext;
+            }
+            else wow_xs->Mask = 0;
+        }
         break;
     }
 
@@ -671,7 +685,7 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
             wow_frame->Sp = context->Sp;
             wow_frame->Lr = context->Lr;
             wow_frame->Pc = context->Pc & ~1;
-            wow_frame->Cpsr = context->Cpsr & cpsr_user_mask;
+            wow_frame->Cpsr = context->Cpsr;
             if (context->Cpsr & 0x20) wow_frame->Pc |= 1; /* thumb */
         }
         if (flags & CONTEXT_FLOATING_POINT)
@@ -766,7 +780,27 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
             context->Dr6 = wow_frame->Dr6;
             context->Dr7 = wow_frame->Dr7;
         }
-        /* FIXME: CONTEXT_I386_XSTATE */
+        if (needed_flags & CONTEXT_I386_XSTATE)
+        {
+            CONTEXT_EX *xctx = (CONTEXT_EX *)(context + 1);
+            CONTEXT_EX *wow_xctx = (CONTEXT_EX *)(wow_frame + 1);
+            XSTATE *xs = (XSTATE *)((char *)xctx + xctx->XState.Offset);
+            XSTATE *wow_xs = (XSTATE *)((char *)wow_xctx + wow_xctx->XState.Offset);
+
+            if (xctx->XState.Length < sizeof(XSAVE_AREA_HEADER) || xctx->XState.Length > sizeof(XSTATE))
+                return STATUS_INVALID_PARAMETER;
+
+            xs->Mask &= XSTATE_MASK_AVX;
+            xs->CompactionMask = 0;
+            memset( xs->Reserved, 0, sizeof(xs->Reserved) );
+            if (xs->Mask)
+            {
+                if (xctx->XState.Length < sizeof(XSTATE)) return STATUS_BUFFER_OVERFLOW;
+                if (wow_xs->Mask & XSTATE_MASK_AVX) xs->YmmContext = wow_xs->YmmContext;
+                else memset( &xs->YmmContext, 0, sizeof(xs->YmmContext) );
+            }
+            context->ContextFlags |= CONTEXT_I386_XSTATE;
+        }
         set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
         break;
     }
@@ -956,17 +990,11 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "stp d14, d15, [x29, #0x90]\n\t"
                    "stp x1, x2, [x29, #0xa0]\n\t" /* ret_ptr, ret_len */
 #ifdef __APPLE__
-                   /* Save lr and parameters */
                    "mov x20, x0\n\t"
                    "mov x21, x3\n\t"
                    "mov x22, x4\n\t"
-                   "mov x23, x30\n\t"
-
-                   /* os_set_custom_x18_abi_enabled( true ) */
                    "mov x0, #1\n\t"
                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
-
-                   "mov x30, x23\n\t"
                    "mov x4,  x22\n\t"
                    "mov x3,  x21\n\t"
                    "mov x0,  x20\n\t"
@@ -1181,7 +1209,7 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
     {
         TRACE( "returning to user mode ip=%p ret=%08x\n", (void *)frame->pc, rec->ExceptionCode );
         REGn_sig(0, context)  = rec->ExceptionCode;
-        REGn_sig(24, context) = (ULONG_PTR)data->teb;
+        REGn_sig(1, context)  = (ULONG_PTR)data->teb;
         SP_sig(context)       = (ULONG_PTR)frame;
         PC_sig(context)       = (ULONG_PTR)__wine_syscall_dispatcher_return;
         return TRUE;
@@ -1598,7 +1626,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     }
     FP_sig(sigcontext)     = frame->fp;
     LR_sig(sigcontext)     = frame->lr;
-    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & cpsr_host_mask) | frame->cpsr;
+    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & ~cpsr_user_mask) | frame->cpsr;
     for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = frame->x[i];
 
 #ifdef linux
@@ -1717,7 +1745,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     if ((i386_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
     {
         XMM_SAVE_AREA32 *fpu = (XMM_SAVE_AREA32 *)i386_context->ExtendedRegisters;
-        i386_context->ContextFlags = CONTEXT_I386_ALL;
+        i386_context->ContextFlags = CONTEXT_I386_ALL | CONTEXT_I386_XSTATE;
         i386_context->Eax = (ULONG_PTR)entry;
         i386_context->Ebx = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
         i386_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;
@@ -1866,11 +1894,8 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "stp x4, x5, [sp, #0x20]\n\t"
                    "stp x6, x7, [sp, #0x30]\n\t"
                    "str x8,     [sp, #0x40]\n\t"
-
-                   /* os_set_custom_x18_abi_enabled( false ) */
                    "mov x0, xzr\n\t"
                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
-
                    "ldp x2, x3, [sp, #0x10]\n\t"
                    "ldp x4, x5, [sp, #0x20]\n\t"
                    "ldp x6, x7, [sp, #0x30]\n\t"
@@ -1904,21 +1929,10 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
 #ifdef __APPLE__
-                   "stp x0, x1, [sp, #-0x50]!\n\t"
-                   "stp x2, x3, [sp, #0x10]\n\t"
-                   "stp x4, x5, [sp, #0x20]\n\t"
-                   "stp x6, x7, [sp, #0x30]\n\t"
-                   "str x8,     [sp, #0x40]\n\t"
-
-                   /* os_set_custom_x18_abi_enabled( true ) */
+                   "mov x21, x0\n\t"
                    "mov x0, #1\n\t"
                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
-
-                   "ldp x2, x3, [sp, #0x10]\n\t"
-                   "ldp x4, x5, [sp, #0x20]\n\t"
-                   "ldp x6, x7, [sp, #0x30]\n\t"
-                   "ldr x8,     [sp, #0x40]\n\t"
-                   "ldp x0, x1, [sp], #0x50\n\t"
+                   "mov x0, x21\n\t"
 #endif
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
@@ -2004,7 +2018,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
 
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
-                   "ldr w11, [x24, #0x380]\n\t" /* thread_data->syscall_trace */
+                   "ldr w11, [x1, #0x380]\n\t" /* thread_data->syscall_trace */
                    "cbnz x11, " __ASM_LOCAL_LABEL("trace_syscall_ret") "\n\t"
                    "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
 
@@ -2048,42 +2062,26 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    __ASM_LOCAL_LABEL("__wine_unix_call_dispatcher_kernel_stack") ":\n\t"
                    "mov x19, sp\n\t"
                    __ASM_CFI_CFA_IS_AT2(x19, 0x98, 0x02) /* frame->syscall_cfa */
-#ifdef __APPLE__
-                   /* Save lr and parameters to this function */
-                   "mov x20, x0\n\t"
-                   "mov x21, x1\n\t"
-                   "mov x22, x2\n\t"
-                   "mov x23, x30\n\t"
-
-                   /* os_set_custom_x18_abi_enabled( false ) */
-                   "mov x0, xzr\n\t"
-                   "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
-
-                   "mov x30, x23\n\t"
-                   "mov x2,  x22\n\t"
-                   "mov x1,  x21\n\t"
-                   "mov x0,  x20\n\t"
-#endif
                    "ldr x16, [x0, x1, lsl 3]\n\t"
                    "mov x0, x2\n\t"             /* args */
+#ifdef __APPLE__
+                   "mov x20, x0\n\t"
+                   "mov x21, x16\n\t"
+                   "mov x0, xzr\n\t"
+                   "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
+                   "mov x16, x21\n\t"
+                   "mov x0,  x20\n\t"
+#endif
                    "blr x16\n\t"
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "cbnz w16, " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n\t"
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
 #ifdef __APPLE__
-                   /* Save lr and return value */
                    "mov x20, x0\n\t"
-                   "mov x23, x30\n\t"
-
-                   /* os_set_custom_x18_abi_enabled( true ) */
                    "mov x0, #1\n\t"
                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
-
-                   "mov x30, x23\n\t"
                    "mov x0,  x20\n\t"
-
                    "ldp x20, x21, [sp, #0xa0]\n\t"
-                   "ldp x22, x23, [sp, #0xb0]\n\t"
 #endif
                    "ldp x18, x19, [sp, #0x90]\n\t"
                    "ldp x16, x17, [sp, #0xf8]\n\t"

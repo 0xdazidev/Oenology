@@ -1,9 +1,9 @@
 {
   "bundle_id": "com.codeweavers.CrossOver",
-  "app_version": "20261111",
-  "app_build": "27.0.0.41303",
-  "wine_version": "11.21",
-  "moltenvk_sha256": "051834f8b5b40b00558fbd5e192d21af8998c596b4f2f06dd5f5b2dc1eecc3e3",
+  "app_version": "20261211",
+  "app_build": "27.0.0.41428",
+  "wine_version": "11.23",
+  "moltenvk_sha256": "379fc38120d2a02608eaaac4947f4d1485e91d4239c4cef124ce961c6c4062b9",
   "unix_modules": [
     "ntdll/ntdll.so:ntdll.so",
     "win32u/win32u.so:win32u.so",

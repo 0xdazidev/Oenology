@@ -177,6 +177,7 @@ static BOOL prefix_needs_update(void)
     if (size - dos->e_lfanew < offsetof( IMAGE_NT_HEADERS, OptionalHeader )) return TRUE;
     nt = (IMAGE_NT_HEADERS *)((char *)buffer + dos->e_lfanew);
     if (nt->FileHeader.Machine == machines[0].Machine) return FALSE;
+    TRACE( "forcing update for machine %x / %x\n", nt->FileHeader.Machine, machines[0].Machine );
     return TRUE;
 }
 
@@ -1408,8 +1409,8 @@ static int ProcessWindowsFileProtection(void)
             RegQueryValueExW( hkey, L"SFCDllCacheDir", 0, NULL, (LPBYTE)dllcache, &sz);
             lstrcatW( dllcache, L"\\*" );
         }
+        RegCloseKey(hkey);
     }
-    RegCloseKey(hkey);
 
     if (!dllcache)
     {
