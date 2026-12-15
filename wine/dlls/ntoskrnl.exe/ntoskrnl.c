@@ -1669,6 +1669,7 @@ static void free_driver_object( void *obj )
     struct wine_driver *driver = obj;
     RtlFreeUnicodeString( &driver->driver_obj.DriverName );
     RtlFreeUnicodeString( &driver->driver_obj.DriverExtension->ServiceKeyName );
+    RtlFreeUnicodeString( &driver->registry_path );
     free_kernel_object( driver );
 }
 
@@ -1688,6 +1689,7 @@ POBJECT_TYPE IoDriverObjectType = &driver_type;
 NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
 {
     struct wine_driver *driver;
+    const WCHAR *key_name;
     NTSTATUS status;
     unsigned int i;
 
@@ -1706,7 +1708,10 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
     driver->driver_obj.DriverInit      = init;
     driver->driver_obj.DriverExtension = &driver->driver_extension;
     driver->driver_extension.DriverObject   = &driver->driver_obj;
-    build_driver_keypath( driver->driver_obj.DriverName.Buffer, &driver->driver_extension.ServiceKeyName );
+    build_driver_keypath( driver->driver_obj.DriverName.Buffer, &driver->registry_path );
+    if ((key_name = wcsrchr( driver->registry_path.Buffer, '\\' ))) key_name++;
+    else key_name = driver->registry_path.Buffer;
+    RtlCreateUnicodeString( &driver->driver_extension.ServiceKeyName, key_name );
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         driver->driver_obj.MajorFunction[i] = unhandled_irp;
     list_init( &driver->root_pnp_devices );
@@ -1716,7 +1721,7 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
         ERR( "failed to insert driver %s in tree\n", debugstr_us(name) );
     LeaveCriticalSection( &drivers_cs );
 
-    status = driver->driver_obj.DriverInit( &driver->driver_obj, &driver->driver_extension.ServiceKeyName );
+    status = driver->driver_obj.DriverInit( &driver->driver_obj, &driver->registry_path );
     if (status)
     {
         IoDeleteDriver( &driver->driver_obj );
@@ -3706,6 +3711,115 @@ VOID WINAPI MmLockPagableSectionByHandle(PVOID ImageSectionHandle)
     FIXME("stub %p\n", ImageSectionHandle);
 }
 
+struct mdl_pinned_view
+{
+    struct list entry;
+    MDL *mdl;
+    void *base;
+    void *pending_unmap;
+};
+
+static struct list mdl_pinned_views = LIST_INIT( mdl_pinned_views );
+DECLARE_CRITICAL_SECTION( mdl_pinned_views_cs );
+
+static void track_mdl_pinned_view( MDL *mdl, void *base )
+{
+    struct mdl_pinned_view *view, *existing = NULL;
+
+    if (!base) return;
+
+    EnterCriticalSection( &mdl_pinned_views_cs );
+    LIST_FOR_EACH_ENTRY( view, &mdl_pinned_views, struct mdl_pinned_view, entry )
+    {
+        if (view->mdl == mdl)
+        {
+            existing = view;
+            break;
+        }
+    }
+    if (existing)
+    {
+        existing->base = base;
+    }
+    else if ((view = calloc( 1, sizeof(*view) )))
+    {
+        view->mdl = mdl;
+        view->base = base;
+        list_add_tail( &mdl_pinned_views, &view->entry );
+    }
+    LeaveCriticalSection( &mdl_pinned_views_cs );
+}
+
+static void release_mdl_pinned_view( MDL *mdl )
+{
+    struct mdl_pinned_view *view, *other;
+    void *pending = NULL;
+    BOOL still_pinned = FALSE;
+
+    EnterCriticalSection( &mdl_pinned_views_cs );
+    LIST_FOR_EACH_ENTRY( view, &mdl_pinned_views, struct mdl_pinned_view, entry )
+    {
+        if (view->mdl == mdl)
+        {
+            pending = view->pending_unmap;
+            list_remove( &view->entry );
+            free( view );
+            break;
+        }
+    }
+    if (pending)
+    {
+        LIST_FOR_EACH_ENTRY( other, &mdl_pinned_views, struct mdl_pinned_view, entry )
+        {
+            if (other->pending_unmap == pending)
+            {
+                still_pinned = TRUE;
+                break;
+            }
+        }
+    }
+    LeaveCriticalSection( &mdl_pinned_views_cs );
+
+    if (pending && !still_pinned)
+        NtUnmapViewOfSection( NtCurrentProcess(), pending );
+}
+
+/***********************************************************************
+ *           ZwUnmapViewOfSection   (NTOSKRNL.EXE.@)
+ */
+NTSTATUS WINAPI ZwUnmapViewOfSection( HANDLE process, void *base )
+{
+    MEMORY_BASIC_INFORMATION mbi, view_mbi;
+    struct mdl_pinned_view *view;
+    BOOL deferred = FALSE;
+
+    TRACE( "%p, %p\n", process, base );
+
+    if (process != NtCurrentProcess() ||
+        NtQueryVirtualMemory( process, base, MemoryBasicInformation, &mbi, sizeof(mbi), NULL ))
+        return NtUnmapViewOfSection( process, base );
+
+    EnterCriticalSection( &mdl_pinned_views_cs );
+    LIST_FOR_EACH_ENTRY( view, &mdl_pinned_views, struct mdl_pinned_view, entry )
+    {
+        if (!NtQueryVirtualMemory( process, view->base, MemoryBasicInformation, &view_mbi, sizeof(view_mbi), NULL ) &&
+            view_mbi.AllocationBase == mbi.AllocationBase)
+        {
+            view->pending_unmap = mbi.AllocationBase;
+            deferred = TRUE;
+        }
+    }
+    LeaveCriticalSection( &mdl_pinned_views_cs );
+
+    if (deferred)
+    {
+        TRACE( "deferring unmap of %p while locked MDL references it\n", mbi.AllocationBase );
+        return STATUS_SUCCESS;
+    }
+
+    return NtUnmapViewOfSection( process, base );
+}
+
 /***********************************************************************
  *           MmMapLockedPages   (NTOSKRNL.EXE.@)
  */
@@ -3715,6 +3829,7 @@ PVOID WINAPI MmMapLockedPages( MDL *mdl, KPROCESSOR_MODE mode )
 
     mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
     mdl->MappedSystemVa = (char *)mdl->StartVa + mdl->ByteOffset;
+    track_mdl_pinned_view( mdl, mdl->MappedSystemVa );
     return mdl->MappedSystemVa;
 }
 
@@ -3740,6 +3855,7 @@ void WINAPI MmUnmapLockedPages( void *base, MDL *mdl )
     TRACE( "%p %p\n", base, mdl );
 
     mdl->MdlFlags &= ~MDL_MAPPED_TO_SYSTEM_VA;
+    release_mdl_pinned_view( mdl );
 }
 
 /***********************************************************************
@@ -3788,6 +3904,8 @@ void WINAPI  MmUnlockPages(PMDLX MemoryDescriptorList)
     TRACE("(%p)\n", MemoryDescriptorList);
 
     MemoryDescriptorList->MdlFlags &= ~MDL_PAGES_LOCKED;
+    if (!(MemoryDescriptorList->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA))
+        release_mdl_pinned_view( MemoryDescriptorList );
 }
 
 
