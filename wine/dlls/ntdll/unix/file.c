@@ -1377,13 +1377,18 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
     if (ret == -1) return ret;
     *attr |= get_file_attributes( st );
     if (reparse_tag) *reparse_tag = 0;
-    /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
-    if (options & FILE_OPEN_REPARSE_POINT)
+    /* Consider Unix mount points to be mount-point reparse points only when
+     * explicitly opened with FILE_OPEN_REPARSE_POINT and querying reparse tag
+     * info (e.g. FileAttributeTagInformation from GetVolumePathNameW /
+     * GetVolumeInformationW / GetVolumeNameForVolumeMountPointW). Do not leak
+     * FILE_ATTRIBUTE_REPARSE_POINT to basic attribute queries on external
+     * volumes like Z:\Volumes\<disk>, which breaks safe-archive / path checks. */
+    if ((options & FILE_OPEN_REPARSE_POINT) && reparse_tag)
     {
         if (fd_is_mount_point( fd, st ))
         {
             *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
-            if (reparse_tag) *reparse_tag = IO_REPARSE_TAG_MOUNT_POINT;
+            *reparse_tag = IO_REPARSE_TAG_MOUNT_POINT;
         }
     }
 
@@ -1466,8 +1471,6 @@ static NTSTATUS fd_set_file_info( int fd, UINT attr, BOOL force_set_xattr )
 static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG *reparse_tag )
 {
     char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
-    size_t len = strlen( path );
-    char *parent_path;
     char attr_data[65];
     int attr_len, ret;
 
@@ -1486,22 +1489,11 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
             if (reparse_tag) *reparse_tag = IO_REPARSE_TAG_LX_SYMLINK;
         }
     }
-    else if (S_ISDIR( st->st_mode ) && (parent_path = malloc( len + 4 )))
-    {
-        struct stat parent_st;
-
-        /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
-        strcpy( parent_path, path );
-        strcat( parent_path, "/.." );
-        if (!stat( parent_path, &parent_st )
-                && (st->st_dev != parent_st.st_dev || st->st_ino == parent_st.st_ino))
-        {
-            *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
-            if (reparse_tag) *reparse_tag = IO_REPARSE_TAG_MOUNT_POINT;
-        }
-
-        free( parent_path );
-    }
+    /* Do not mark Unix mount points (such as macOS /Volumes/<disk> or /) as
+     * FILE_ATTRIBUTE_REPARSE_POINT in name/directory attribute queries; real
+     * symlinks (S_ISLNK above) and explicit Windows reparse points (XATTR_REPARSE
+     * below) remain flagged, while volume APIs detect mount points via
+     * NtOpenFile(FILE_OPEN_REPARSE_POINT) + FileAttributeTagInformation. */
     *attr |= get_file_attributes( st );
 
     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );

@@ -1968,11 +1968,17 @@ DWORD WINAPI DECLSPEC_HOTPATCH GetFinalPathNameByHandleW( HANDLE file, LPWSTR pa
     /* Get information required for VOLUME_NAME_NONE, VOLUME_NAME_GUID and VOLUME_NAME_NT */
     if (flags == VOLUME_NAME_NONE || flags == VOLUME_NAME_GUID || flags == VOLUME_NAME_NT)
     {
+        DWORD name_len = lstrlenW(info->Name.Buffer);
+        BOOL exact_mount_root;
+
         if (!GetVolumePathNameW( info->Name.Buffer, drive_part, MAX_PATH )) goto done;
         drive_part_len = lstrlenW(drive_part);
-        if (!drive_part_len || drive_part_len > lstrlenW(info->Name.Buffer) ||
-            drive_part[drive_part_len-1] != '\\' ||
-            CompareStringOrdinal( info->Name.Buffer, drive_part_len, drive_part, drive_part_len, TRUE ) != CSTR_EQUAL)
+        exact_mount_root = (drive_part_len == name_len + 1 && drive_part[drive_part_len - 1] == '\\' &&
+                            CompareStringOrdinal( info->Name.Buffer, name_len, drive_part, name_len, TRUE ) == CSTR_EQUAL);
+        if (!exact_mount_root &&
+            (!drive_part_len || drive_part_len > name_len ||
+             drive_part[drive_part_len-1] != '\\' ||
+             CompareStringOrdinal( info->Name.Buffer, drive_part_len, drive_part, drive_part_len, TRUE ) != CSTR_EQUAL))
         {
             FIXME( "Path %s returned by GetVolumePathNameW does not match file path %s\n",
                    debugstr_w(drive_part), debugstr_w(info->Name.Buffer) );
@@ -1983,7 +1989,7 @@ DWORD WINAPI DECLSPEC_HOTPATCH GetFinalPathNameByHandleW( HANDLE file, LPWSTR pa
 
     if (flags == VOLUME_NAME_NONE)
     {
-        ptr = info->Name.Buffer + drive_part_len - 1;
+        ptr = (drive_part_len > lstrlenW(info->Name.Buffer)) ? L"\\" : info->Name.Buffer + drive_part_len - 1;
         result = lstrlenW(ptr);
         if (result < count) memcpy(path, ptr, (result + 1) * sizeof(WCHAR));
         else result++;
@@ -1994,7 +2000,7 @@ DWORD WINAPI DECLSPEC_HOTPATCH GetFinalPathNameByHandleW( HANDLE file, LPWSTR pa
 
         /* GetVolumeNameForVolumeMountPointW sets error code on failure */
         if (!GetVolumeNameForVolumeMountPointW( drive_part, volume_prefix, 50 )) goto done;
-        ptr = info->Name.Buffer + drive_part_len;
+        ptr = (drive_part_len > lstrlenW(info->Name.Buffer)) ? L"" : info->Name.Buffer + drive_part_len;
         result = lstrlenW(volume_prefix) + lstrlenW(ptr);
         if (result < count)
         {
@@ -2011,10 +2017,20 @@ DWORD WINAPI DECLSPEC_HOTPATCH GetFinalPathNameByHandleW( HANDLE file, LPWSTR pa
     {
         WCHAR nt_prefix[MAX_PATH];
 
-        /* QueryDosDeviceW sets error code on failure */
-        drive_part[drive_part_len - 1] = 0;
-        if (!QueryDosDeviceW( drive_part, nt_prefix, MAX_PATH )) goto done;
-        ptr = info->Name.Buffer + drive_part_len - 1;
+        if (drive_part_len > 3)
+        {
+            WCHAR volume_prefix[51];
+            if (!GetVolumeNameForVolumeMountPointW( drive_part, volume_prefix, 50 )) goto done;
+            volume_prefix[lstrlenW(volume_prefix) - 1] = 0; /* strip trailing '\' */
+            if (!QueryDosDeviceW( volume_prefix + 4, nt_prefix, MAX_PATH )) goto done;
+        }
+        else
+        {
+            /* QueryDosDeviceW sets error code on failure */
+            drive_part[drive_part_len - 1] = 0;
+            if (!QueryDosDeviceW( drive_part, nt_prefix, MAX_PATH )) goto done;
+        }
+        ptr = (drive_part_len > lstrlenW(info->Name.Buffer)) ? L"\\" : info->Name.Buffer + drive_part_len - 1;
         result = lstrlenW(nt_prefix) + lstrlenW(ptr);
         if (result < count)
         {

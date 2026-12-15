@@ -36,6 +36,7 @@
 #define WINE_MOUNTMGR_EXTENSIONS
 #include "ddk/mountmgr.h"
 #include "ddk/wdm.h"
+#include "ddk/ntifs.h"
 #include "kernelbase.h"
 #include "wine/debug.h"
 
@@ -137,6 +138,32 @@ static DWORD get_mountmgr_drive_type( LPCWSTR root )
 }
 
 
+/* check if an NT path refers to a volume mount point reparse point */
+static BOOL is_volume_mount_point( const UNICODE_STRING *nt_name )
+{
+    UNICODE_STRING path = *nt_name;
+    FILE_ATTRIBUTE_TAG_INFORMATION attr_info;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    HANDLE handle;
+    NTSTATUS status;
+
+    if (path.Length > 7 * sizeof(WCHAR) && path.Buffer[path.Length / sizeof(WCHAR) - 1] == '\\')
+        path.Length -= sizeof(WCHAR);
+
+    InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, NULL );
+    status = NtOpenFile( &handle, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &attr, &io,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT );
+    if (status) return FALSE;
+
+    status = NtQueryInformationFile( handle, &io, &attr_info, sizeof(attr_info), FileAttributeTagInformation );
+    NtClose( handle );
+    return !status &&
+           (attr_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           attr_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT;
+}
+
 /***********************************************************************
  *           GetVolumeInformationW   (kernelbase.@)
  */
@@ -162,14 +189,18 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetVolumeInformationW( LPCWSTR root, LPWSTR label,
     for (i = 4; i < nt_name.Length / sizeof(WCHAR); i++) if (nt_name.Buffer[i] == '\\') break;
     if (i != nt_name.Length / sizeof(WCHAR) - 1)
     {
-        /* check if root contains an explicit subdir */
-        if (root[0] && root[1] == ':') root += 2;
-        while (*root == '\\') root++;
-        if (wcschr( root, '\\' ))
-            SetLastError( ERROR_DIR_NOT_ROOT );
-        else
-            SetLastError( ERROR_INVALID_NAME );
-        goto done;
+        if (nt_name.Buffer[nt_name.Length / sizeof(WCHAR) - 1] != '\\' ||
+            !is_volume_mount_point( &nt_name ))
+        {
+            /* check if root contains an explicit subdir */
+            if (root[0] && root[1] == ':') root += 2;
+            while (*root == '\\') root++;
+            if (wcschr( root, '\\' ))
+                SetLastError( ERROR_DIR_NOT_ROOT );
+            else
+                SetLastError( ERROR_INVALID_NAME );
+            goto done;
+        }
     }
 
     InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
@@ -245,25 +276,216 @@ BOOL WINAPI GetVolumeInformationA( LPCSTR root, LPSTR label,
 }
 
 
+static MOUNTMGR_MOUNT_POINTS *query_mount_points( HANDLE mgr, MOUNTMGR_MOUNT_POINT *input, DWORD insize )
+{
+    MOUNTMGR_MOUNT_POINTS *output;
+    DWORD outsize = 1024;
+    DWORD br;
+
+    for (;;)
+    {
+        if (!(output = HeapAlloc( GetProcessHeap(), 0, outsize )))
+        {
+            SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+            return NULL;
+        }
+        if (DeviceIoControl( mgr, IOCTL_MOUNTMGR_QUERY_POINTS, input, insize, output, outsize, &br, NULL )) break;
+        outsize = output->Size;
+        HeapFree( GetProcessHeap(), 0, output );
+        if (GetLastError() != ERROR_MORE_DATA) return NULL;
+    }
+    return output;
+}
+
+static BOOL format_volume_guid_from_points( MOUNTMGR_MOUNT_POINTS *output, LPWSTR volume, DWORD size )
+{
+    MOUNTMGR_MOUNT_POINT *o1;
+    DWORD i;
+
+    if (!output->NumberOfMountPoints)
+    {
+        SetLastError( ERROR_NO_VOLUME_ID );
+        return FALSE;
+    }
+
+    o1 = &output->MountPoints[0];
+    for (i = 0; i < output->NumberOfMountPoints; i++, o1++)
+    {
+        WCHAR *p = (WCHAR *)((char *)output + o1->SymbolicLinkNameOffset);
+        if (o1->SymbolicLinkNameLength >= 48 * sizeof(WCHAR) &&
+            !wcsncmp( p, L"\\??\\Volume{", 11 ))
+        {
+            if ((o1->SymbolicLinkNameLength / sizeof(WCHAR)) + 2 > size)
+            {
+                SetLastError( ERROR_FILENAME_EXCED_RANGE );
+                return FALSE;
+            }
+            memcpy( volume, p, o1->SymbolicLinkNameLength );
+            volume[o1->SymbolicLinkNameLength / sizeof(WCHAR)] = '\\';
+            volume[o1->SymbolicLinkNameLength / sizeof(WCHAR) + 1] = 0;
+            volume[1] = '\\';  /* map \??\ to \\?\ */
+            return TRUE;
+        }
+    }
+    SetLastError( ERROR_NO_VOLUME_ID );
+    return FALSE;
+}
+
+static BOOL get_mount_point_volume_name( LPCWSTR path, LPWSTR volume, DWORD size )
+{
+    UNICODE_STRING nt_name;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    FILE_ATTRIBUTE_TAG_INFORMATION attr_info;
+    FILE_OBJECTID_BUFFER obj_id;
+    char reparse_buf[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    HANDLE handle = INVALID_HANDLE_VALUE, mgr = INVALID_HANDLE_VALUE;
+    struct mountmgr_unix_drive *udrive = NULL;
+    DWORD udrive_size = sizeof(*udrive) + MAX_PATH;
+    MOUNTMGR_MOUNT_POINT *spec = NULL;
+    MOUNTMGR_MOUNT_POINTS *output = NULL;
+    const char *unix_mount;
+    ULONGLONG unix_dev;
+    DWORD br, spec_size, uid_len;
+    NTSTATUS status;
+    BOOL ret = FALSE;
+
+    if (!RtlDosPathNameToNtPathName_U( path, &nt_name, NULL, NULL ))
+    {
+        SetLastError( ERROR_PATH_NOT_FOUND );
+        return FALSE;
+    }
+    if (nt_name.Length > 7 * sizeof(WCHAR) && nt_name.Buffer[nt_name.Length / sizeof(WCHAR) - 1] == '\\')
+        nt_name.Length -= sizeof(WCHAR);
+
+    InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
+    status = NtOpenFile( &handle, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &attr, &io,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT );
+    RtlFreeUnicodeString( &nt_name );
+    if (status)
+    {
+        set_ntstatus( status );
+        return FALSE;
+    }
+
+    status = NtQueryInformationFile( handle, &io, &attr_info, sizeof(attr_info), FileAttributeTagInformation );
+    if (status || !(attr_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        attr_info.ReparseTag != IO_REPARSE_TAG_MOUNT_POINT)
+    {
+        NtClose( handle );
+        SetLastError( ERROR_NOT_A_REPARSE_POINT );
+        return FALSE;
+    }
+
+    if (!NtFsControlFile( handle, NULL, NULL, NULL, &io, FSCTL_GET_REPARSE_POINT,
+                          NULL, 0, reparse_buf, sizeof(reparse_buf) ))
+    {
+        REPARSE_DATA_BUFFER *rep = (REPARSE_DATA_BUFFER *)reparse_buf;
+        if (rep->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
+        {
+            const WCHAR *target = rep->MountPointReparseBuffer.PathBuffer +
+                                  rep->MountPointReparseBuffer.SubstituteNameOffset / sizeof(WCHAR);
+            USHORT target_len = rep->MountPointReparseBuffer.SubstituteNameLength / sizeof(WCHAR);
+            if (target_len >= 48 && !wcsncmp( target, L"\\??\\Volume{", 11 ))
+            {
+                if (target[target_len - 1] == '\\') target_len--;
+                if (target_len + 2 <= size)
+                {
+                    memcpy( volume, target, target_len * sizeof(WCHAR) );
+                    volume[target_len] = '\\';
+                    volume[target_len + 1] = 0;
+                    volume[1] = '\\';
+                    NtClose( handle );
+                    return TRUE;
+                }
+                NtClose( handle );
+                SetLastError( ERROR_FILENAME_EXCED_RANGE );
+                return FALSE;
+            }
+        }
+    }
+
+    status = NtFsControlFile( handle, NULL, NULL, NULL, &io, FSCTL_GET_OBJECT_ID,
+                              NULL, 0, &obj_id, sizeof(obj_id) );
+    NtClose( handle );
+    if (status)
+    {
+        set_ntstatus( status );
+        return FALSE;
+    }
+    memcpy( &unix_dev, obj_id.ObjectId, sizeof(unix_dev) );
+
+    mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, 0, 0 );
+    if (mgr == INVALID_HANDLE_VALUE) return FALSE;
+
+    for (;;)
+    {
+        if (!(udrive = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, udrive_size )))
+        {
+            SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+            goto done;
+        }
+        udrive->unix_dev = unix_dev;
+        if (DeviceIoControl( mgr, IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE, udrive, sizeof(*udrive),
+                             udrive, udrive_size, &br, NULL ))
+            break;
+        if (GetLastError() != ERROR_MORE_DATA || udrive->size <= udrive_size)
+        {
+            SetLastError( ERROR_NOT_A_REPARSE_POINT );
+            goto done;
+        }
+        udrive_size = udrive->size;
+        HeapFree( GetProcessHeap(), 0, udrive );
+        udrive = NULL;
+    }
+
+    if (!udrive->mount_point_offset)
+    {
+        SetLastError( ERROR_NO_VOLUME_ID );
+        goto done;
+    }
+    unix_mount = (const char *)udrive + udrive->mount_point_offset;
+    uid_len = max( 4, (DWORD)strlen( unix_mount ) + 1 );
+    spec_size = sizeof(*spec) + uid_len;
+    if (!(spec = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, spec_size )))
+    {
+        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+        goto done;
+    }
+    spec->UniqueIdOffset = sizeof(*spec);
+    spec->UniqueIdLength = uid_len;
+    memcpy( (char *)spec + spec->UniqueIdOffset, unix_mount, strlen( unix_mount ) + 1 );
+
+    if ((output = query_mount_points( mgr, spec, spec_size )))
+        ret = format_volume_guid_from_points( output, volume, size );
+
+done:
+    HeapFree( GetProcessHeap(), 0, output );
+    HeapFree( GetProcessHeap(), 0, spec );
+    HeapFree( GetProcessHeap(), 0, udrive );
+    CloseHandle( mgr );
+    return ret;
+}
+
 /***********************************************************************
  *           GetVolumeNameForVolumeMountPointW   (kernelbase.@)
  */
 BOOL WINAPI GetVolumeNameForVolumeMountPointW( LPCWSTR path, LPWSTR volume, DWORD size )
 {
-    MOUNTMGR_MOUNT_POINT *input = NULL, *o1;
+    MOUNTMGR_MOUNT_POINT *input = NULL;
     MOUNTMGR_MOUNT_POINTS *output = NULL;
-    WCHAR *p;
-    char *r;
-    DWORD i, i_size = 1024, o_size = 1024;
+    DWORD i_size = 1024;
     WCHAR *nonpersist_name;
     WCHAR symlink_name[MAX_PATH];
     NTSTATUS status;
     HANDLE mgr = INVALID_HANDLE_VALUE;
     BOOL ret = FALSE;
-    DWORD br;
+    DWORD len;
 
     TRACE("(%s, %p, %lx)\n", debugstr_w(path), volume, size);
-    if (path[lstrlenW(path)-1] != '\\')
+    if (!path || !(len = lstrlenW(path)) || path[len - 1] != '\\')
     {
         SetLastError( ERROR_INVALID_NAME );
         return FALSE;
@@ -274,25 +496,58 @@ BOOL WINAPI GetVolumeNameForVolumeMountPointW( LPCWSTR path, LPWSTR volume, DWOR
         SetLastError( ERROR_FILENAME_EXCED_RANGE );
         return FALSE;
     }
-    /* if length of input is > 3 then it must be a mounted folder */
-    if (lstrlenW(path) > 3)
+
+    if (!wcsncmp( path, L"\\\\?\\", 4 ) || !wcsncmp( path, L"\\\\.\\", 4 ))
     {
-        FIXME("Mounted Folders are not yet supported\n");
-        SetLastError( ERROR_NOT_A_REPARSE_POINT );
-        return FALSE;
+        if (len == 49 && !wcsnicmp( path + 4, L"Volume{", 7 ))
+        {
+            MOUNTMGR_MOUNT_POINT *spec;
+            DWORD spec_size = sizeof(*spec) + 48 * sizeof(WCHAR);
+
+            mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_EXISTING, 0, 0 );
+            if (mgr == INVALID_HANDLE_VALUE) return FALSE;
+            if ((spec = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, spec_size )))
+            {
+                WCHAR *name = (WCHAR *)(spec + 1);
+                spec->SymbolicLinkNameOffset = sizeof(*spec);
+                spec->SymbolicLinkNameLength = 48 * sizeof(WCHAR);
+                memcpy( name, path, 48 * sizeof(WCHAR) );
+                name[1] = '?';
+                output = query_mount_points( mgr, spec, spec_size );
+                HeapFree( GetProcessHeap(), 0, spec );
+                if (output)
+                {
+                    if (output->NumberOfMountPoints)
+                    {
+                        memcpy( volume, path, 50 * sizeof(WCHAR) );
+                        volume[1] = '\\';
+                        ret = TRUE;
+                    }
+                    else SetLastError( ERROR_FILE_NOT_FOUND );
+                    HeapFree( GetProcessHeap(), 0, output );
+                }
+            }
+            else SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+            CloseHandle( mgr );
+            return ret;
+        }
+        if (len == 7 && path[5] == ':' && path[6] == '\\')
+        {
+            path += 4;
+            len = 3;
+        }
     }
+
+    /* if length of input is > 3 then it must be a mounted folder */
+    if (len > 3)
+        return get_mount_point_volume_name( path, volume, size );
 
     mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, 0, FILE_SHARE_READ,
                         NULL, OPEN_EXISTING, 0, 0 );
     if (mgr == INVALID_HANDLE_VALUE) return FALSE;
 
     if (!(input = HeapAlloc( GetProcessHeap(), 0, i_size )))
-    {
-        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
-        goto err_ret;
-    }
-
-    if (!(output = HeapAlloc( GetProcessHeap(), 0, o_size )))
     {
         SetLastError( ERROR_NOT_ENOUGH_MEMORY );
         goto err_ret;
@@ -323,51 +578,9 @@ BOOL WINAPI GetVolumeNameForVolumeMountPointW( LPCWSTR path, LPWSTR volume, DWOR
     input->DeviceNameLength = lstrlenW( nonpersist_name) * sizeof(WCHAR);
     i_size = input->DeviceNameOffset + input->DeviceNameLength;
 
-    output->Size = o_size;
-
     /* now get the true volume name from the mountmgr   */
-    if (!DeviceIoControl( mgr, IOCTL_MOUNTMGR_QUERY_POINTS, input, i_size,
-                        output, o_size, &br, NULL ))
-        goto err_ret;
-
-    /* Verify and return the data, note string is not null terminated  */
-    TRACE("found %ld matching mount points\n", output->NumberOfMountPoints);
-    if (output->NumberOfMountPoints < 1)
-    {
-        SetLastError( ERROR_NO_VOLUME_ID );
-        goto err_ret;
-    }
-    o1 = &output->MountPoints[0];
-
-    /* look for the volume name in returned values  */
-    for(i=0;i<output->NumberOfMountPoints;i++)
-    {
-        p = (WCHAR*)((char *)output + o1->SymbolicLinkNameOffset);
-        r = (char *)output + o1->UniqueIdOffset;
-        TRACE("found symlink=%s, unique=%s, devname=%s\n",
-            debugstr_wn(p, o1->SymbolicLinkNameLength/sizeof(WCHAR)),
-            debugstr_an(r, o1->UniqueIdLength),
-            debugstr_wn((WCHAR*)((char *)output + o1->DeviceNameOffset),
-                            o1->DeviceNameLength/sizeof(WCHAR)));
-
-        if (!wcsncmp( p, L"\\??\\Volume{", wcslen(L"\\??\\Volume{") ))
-        {
-            /* is there space in the return variable ?? */
-            if ((o1->SymbolicLinkNameLength/sizeof(WCHAR))+2 > size)
-            {
-                SetLastError( ERROR_FILENAME_EXCED_RANGE );
-                goto err_ret;
-            }
-            memcpy( volume, p, o1->SymbolicLinkNameLength );
-            volume[o1->SymbolicLinkNameLength / sizeof(WCHAR)] = 0;
-            lstrcatW( volume, L"\\" );
-            /* change second char from '?' to '\'  */
-            volume[1] = '\\';
-            ret = TRUE;
-            break;
-        }
-        o1++;
-    }
+    if ((output = query_mount_points( mgr, input, i_size )))
+        ret = format_volume_guid_from_points( output, volume, size );
 
 err_ret:
     HeapFree( GetProcessHeap(), 0, input );
@@ -878,7 +1091,6 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetVolumePathNameW( const WCHAR *path, WCHAR *volu
         HANDLE file;
 
         if (!NtQueryAttributesFile( &attr, &basic_info )
-                && (basic_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
                 && (basic_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)
                 && !NtOpenFile( &file, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &attr, &io,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -887,7 +1099,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetVolumePathNameW( const WCHAR *path, WCHAR *volu
             status = NtQueryInformationFile( file, &io, &attr_info,
                     sizeof(attr_info), FileAttributeTagInformation );
             NtClose( file );
-            if (!status)
+            if (!status && ((attr_info.FileAttributes | basic_info.FileAttributes) & FILE_ATTRIBUTE_REPARSE_POINT))
             {
 
                 if (attr_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
@@ -917,12 +1129,37 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetVolumePathNameW( const WCHAR *path, WCHAR *volu
         return FALSE;
     }
 
-    if (!wcsncmp(path, L"\\\\.\\", 4) || !wcsncmp(path, L"\\\\?\\", 4))
     {
-        if (length >= nt_name.Length / sizeof(WCHAR))
+        DWORD lenW = nt_name.Length / sizeof(WCHAR);
+        BOOL need_slash = (lenW > 0 && nt_name.Buffer[lenW - 1] != '\\');
+
+        if (!wcsncmp(path, L"\\\\.\\", 4) || !wcsncmp(path, L"\\\\?\\", 4))
         {
-            memcpy(volume_path, path, 4 * sizeof(WCHAR));
-            lstrcpynW( volume_path + 4, nt_name.Buffer + 4, length - 4 );
+            if (length >= lenW + (need_slash ? 2 : 0))
+            {
+                memcpy(volume_path, path, 4 * sizeof(WCHAR));
+                lstrcpynW( volume_path + 4, nt_name.Buffer + 4, length - 4 );
+                if (need_slash)
+                {
+                    volume_path[lenW] = '\\';
+                    volume_path[lenW + 1] = 0;
+                }
+
+                TRACE("%s -> %s\n", debugstr_w(path), debugstr_w(volume_path));
+
+                RtlFreeUnicodeString( &nt_name );
+                return TRUE;
+            }
+        }
+        else if (length >= (lenW - 4) + (need_slash ? 2 : 0))
+        {
+            lstrcpynW( volume_path, nt_name.Buffer + 4, length );
+            volume_path[0] = towupper(volume_path[0]);
+            if (need_slash)
+            {
+                volume_path[lenW - 4] = '\\';
+                volume_path[lenW - 3] = 0;
+            }
 
             TRACE("%s -> %s\n", debugstr_w(path), debugstr_w(volume_path));
 
@@ -930,42 +1167,10 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetVolumePathNameW( const WCHAR *path, WCHAR *volu
             return TRUE;
         }
     }
-    else if (length >= (nt_name.Length / sizeof(WCHAR)) - 4)
-    {
-        lstrcpynW( volume_path, nt_name.Buffer + 4, length );
-        volume_path[0] = towupper(volume_path[0]);
-
-        TRACE("%s -> %s\n", debugstr_w(path), debugstr_w(volume_path));
-
-        RtlFreeUnicodeString( &nt_name );
-        return TRUE;
-    }
 
     RtlFreeUnicodeString( &nt_name );
     SetLastError( ERROR_FILENAME_EXCED_RANGE );
     return FALSE;
-}
-
-
-static MOUNTMGR_MOUNT_POINTS *query_mount_points( HANDLE mgr, MOUNTMGR_MOUNT_POINT *input, DWORD insize )
-{
-    MOUNTMGR_MOUNT_POINTS *output;
-    DWORD outsize = 1024;
-    DWORD br;
-
-    for (;;)
-    {
-        if (!(output = HeapAlloc( GetProcessHeap(), 0, outsize )))
-        {
-            SetLastError( ERROR_NOT_ENOUGH_MEMORY );
-            return NULL;
-        }
-        if (DeviceIoControl( mgr, IOCTL_MOUNTMGR_QUERY_POINTS, input, insize, output, outsize, &br, NULL )) break;
-        outsize = output->Size;
-        HeapFree( GetProcessHeap(), 0, output );
-        if (GetLastError() != ERROR_MORE_DATA) return NULL;
-    }
-    return output;
 }
 
 /***********************************************************************
