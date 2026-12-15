@@ -1818,35 +1818,70 @@ static inline BOOL emulate_xgetbv( ucontext_t *sigcontext, CONTEXT *context )
 /* CW HACK 27328, 25932, 27266 */
 static inline BOOL emulate_nop( ucontext_t *sigcontext, CONTEXT *context )
 {
-    BYTE instr[4], *p;
-    unsigned int prefix_count = 0;
-    unsigned int len = virtual_uninterrupted_read_memory( (BYTE *)context->Rip, instr, sizeof(instr) );
+    BYTE instr[15];
+    unsigned int pos = 0, len = virtual_uninterrupted_read_memory( (BYTE *)context->Rip, instr, sizeof(instr) );
+    BYTE modrm, mod, rm;
 
-    if (len < 3)
+    /* Consume legacy prefixes */
+    while (pos < len)
+    {
+        switch (instr[pos])
+        {
+        case 0x26: case 0x2E: case 0x36: case 0x3E:
+        case 0x64: case 0x65: case 0x66: case 0x67:
+        case 0xF0: case 0xF2: case 0xF3:
+            pos++;
+            continue;
+        }
+        break;
+    }
+
+    /* Optional single REX prefix */
+    if (pos < len && (instr[pos] & 0xF0) == 0x40) pos++;
+
+    /* Multi-byte NOP: 0F 1F /0 */
+    if (pos + 3 > len || instr[pos] != 0x0F || instr[pos + 1] != 0x1F)
+        return FALSE;
+    pos += 2;
+
+    modrm = instr[pos++];
+    if ((modrm & 0x38) != 0)
         return FALSE;
 
-    p = instr;
-    if (*p == 0x41)
-    {
-        if (len < 4)
-            return FALSE;
-        prefix_count = 1;
-        p++;
-    }
+    mod = modrm >> 6;
+    rm = modrm & 7;
 
-    if (p[0] == 0x0F && p[1] == 0x1F)
+    if (mod != 3)
     {
-        switch (p[2])
+        BOOL has_sib = (rm == 4);
+        BYTE sib = 0;
+
+        if (has_sib)
         {
-            case 0xC0:
-            case 0xC1:
-            case 0xC2:
-                RIP_sig(sigcontext) += prefix_count + 3;
-                TRACE_(seh)( "emulated an NOP instruction %d\n", prefix_count );
-                return TRUE;
+            if (pos >= len) return FALSE;
+            sib = instr[pos++];
+        }
+
+        if (mod == 0)
+        {
+            if (rm == 5 || (has_sib && (sib & 7) == 5)) pos += 4;
+        }
+        else if (mod == 1)
+        {
+            pos += 1;
+        }
+        else if (mod == 2)
+        {
+            pos += 4;
         }
     }
-    return FALSE;
+
+    if (pos > len || pos > sizeof(instr))
+        return FALSE;
+
+    RIP_sig(sigcontext) += pos;
+    TRACE_(seh)( "emulated an NOP instruction len=%u\n", pos );
+    return TRUE;
 }
 #endif
 
@@ -2718,7 +2753,11 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         /* CW HACK 23427 */
         if (emulate_xgetbv( sigcontext, &context.c )) return;
         /* CW HACK 27328, 25932, 27266 */
-        if (emulate_nop( sigcontext, &context.c )) return;
+        if (emulate_nop( sigcontext, &context.c ))
+        {
+            leave_handler( data, sigcontext );
+            return;
+        }
         if ((rec.ExceptionCode = is_privileged_instr( &context.c ))) break;
 #endif
         rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;

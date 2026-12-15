@@ -376,7 +376,6 @@ done:
 static BOOL display_mode_matches_descriptor(CGDisplayModeRef mode, const struct display_mode_descriptor* desc)
 {
     DWORD mode_io_flags;
-    double mode_refresh;
     CFStringRef mode_pixel_encoding;
 
     if (!desc)
@@ -391,11 +390,8 @@ static BOOL display_mode_matches_descriptor(CGDisplayModeRef mode, const struct 
                                             kDisplayModeInterlacedFlag | kDisplayModeTelevisionFlag))
         return FALSE;
 
-    mode_refresh = CGDisplayModeGetRefreshRate(mode);
-    if (!mode_refresh)
-        mode_refresh = 60;
-    if (fabs(desc->refresh - mode_refresh) > 0.1)
-        return FALSE;
+    /* Ignore refresh rate differences (e.g. ProMotion 60Hz <-> 120Hz) so
+     * display refresh switches do not disable Retina mode mid-session. */
 
     if (CGDisplayModeGetPixelWidth(mode) != desc->pixel_width ||
         CGDisplayModeGetPixelHeight(mode) != desc->pixel_height)
