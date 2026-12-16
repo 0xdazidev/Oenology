@@ -5468,6 +5468,108 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
 }
 
 
+struct sync_pipe_listen
+{
+    struct list entry;
+    HANDLE handle;
+    HANDLE event;
+    unsigned int refcount;
+    BOOL alertable;
+};
+
+static struct list sync_pipe_listens = LIST_INIT( sync_pipe_listens );
+static pthread_mutex_t sync_pipe_listen_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static struct sync_pipe_listen *enter_sync_pipe_listen( HANDLE handle )
+{
+    struct sync_pipe_listen *listen;
+    HANDLE event;
+
+    if (NtCreateEvent( &event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE ))
+        return NULL;
+
+    if (!(listen = malloc( sizeof(*listen) )))
+    {
+        NtClose( event );
+        return NULL;
+    }
+
+    listen->handle    = handle;
+    listen->event     = event;
+    listen->refcount  = 1;
+    listen->alertable = FALSE;
+
+    pthread_mutex_lock( &sync_pipe_listen_mutex );
+    list_add_tail( &sync_pipe_listens, &listen->entry );
+    pthread_mutex_unlock( &sync_pipe_listen_mutex );
+    return listen;
+}
+
+static void leave_sync_pipe_listen( struct sync_pipe_listen *listen )
+{
+    HANDLE event, close_event = 0;
+
+    if (!listen) return;
+
+    pthread_mutex_lock( &sync_pipe_listen_mutex );
+    list_remove( &listen->entry );
+    event = listen->event;
+    pthread_mutex_unlock( &sync_pipe_listen_mutex );
+
+    NtSetEvent( event, NULL );
+
+    pthread_mutex_lock( &sync_pipe_listen_mutex );
+    if (!--listen->refcount)
+    {
+        close_event = listen->event;
+        free( listen );
+    }
+    pthread_mutex_unlock( &sync_pipe_listen_mutex );
+
+    if (close_event) NtClose( close_event );
+}
+
+static void wait_sync_pipe_listen( HANDLE handle )
+{
+    for (;;)
+    {
+        struct sync_pipe_listen *listen, *found = NULL;
+        HANDLE event = 0, close_event = 0;
+        BOOL alertable = FALSE;
+        NTSTATUS status;
+
+        pthread_mutex_lock( &sync_pipe_listen_mutex );
+        LIST_FOR_EACH_ENTRY( listen, &sync_pipe_listens, struct sync_pipe_listen, entry )
+        {
+            if (listen->handle == handle)
+            {
+                found = listen;
+                listen->refcount++;
+                event = listen->event;
+                alertable = listen->alertable;
+                break;
+            }
+        }
+        pthread_mutex_unlock( &sync_pipe_listen_mutex );
+
+        if (!found) return;
+
+        status = NtWaitForSingleObject( event, alertable, NULL );
+
+        pthread_mutex_lock( &sync_pipe_listen_mutex );
+        if (!--found->refcount)
+        {
+            close_event = found->event;
+            free( found );
+        }
+        pthread_mutex_unlock( &sync_pipe_listen_mutex );
+
+        if (close_event) NtClose( close_event );
+        if (status != STATUS_SUCCESS) return;
+    }
+}
+
+
 /* do a read call through the server */
 static unsigned int server_read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
                                       IO_STATUS_BLOCK *io, void *buffer, ULONG size,
@@ -5477,6 +5579,8 @@ static unsigned int server_read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     unsigned int status;
     HANDLE wait_handle;
     ULONG options;
+
+    wait_sync_pipe_listen( handle );
 
     if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
         return STATUS_NO_MEMORY;
@@ -5512,6 +5616,8 @@ static unsigned int server_write_file( HANDLE handle, HANDLE event, PIO_APC_ROUT
     unsigned int status;
     HANDLE wait_handle;
     ULONG options;
+
+    wait_sync_pipe_listen( handle );
 
     if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
         return STATUS_NO_MEMORY;
@@ -5630,6 +5736,7 @@ static NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event,
                                    PVOID out_buffer, UINT out_size )
 {
     struct async_irp *async;
+    struct sync_pipe_listen *pipe_listen = NULL;
     unsigned int status;
     HANDLE wait_handle;
     ULONG options;
@@ -5641,6 +5748,9 @@ static NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event,
         return STATUS_NO_MEMORY;
     async->buffer  = out_buffer;
     async->size    = out_size;
+
+    if (code == FSCTL_PIPE_LISTEN)
+        pipe_listen = enter_sync_pipe_listen( handle );
 
     SERVER_START_REQ( ioctl )
     {
@@ -5657,6 +5767,22 @@ static NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event,
     }
     SERVER_END_REQ;
 
+    if (pipe_listen)
+    {
+        if (wait_handle && status == STATUS_PENDING &&
+            (options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)))
+        {
+            pthread_mutex_lock( &sync_pipe_listen_mutex );
+            pipe_listen->alertable = !!(options & FILE_SYNCHRONOUS_IO_ALERT);
+            pthread_mutex_unlock( &sync_pipe_listen_mutex );
+        }
+        else
+        {
+            leave_sync_pipe_listen( pipe_listen );
+            pipe_listen = NULL;
+        }
+    }
+
     if (status == STATUS_NOT_SUPPORTED)
         WARN("Unsupported ioctl %x (device=%x access=%x func=%x method=%x)\n",
              code, code >> 16, (code >> 14) & 3, (code >> 2) & 0xfff, code & 3);
@@ -5664,6 +5790,7 @@ static NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event,
     if (status != STATUS_PENDING) free( async );
 
     if (wait_handle) status = wait_async( wait_handle, (options & FILE_SYNCHRONOUS_IO_ALERT) );
+    if (pipe_listen) leave_sync_pipe_listen( pipe_listen );
     return status;
 }
 
