@@ -3575,6 +3575,128 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
 
 
 /***********************************************************************
+ *             has_valid_base_relocs
+ *
+ * Check whether a PE image declaring DYNAMIC_BASE actually has valid
+ * base relocation data backed by the file. Some installers (e.g. older
+ * NSIS stubs whose .ndata expansion shifted sections without updating
+ * IMAGE_DIRECTORY_ENTRY_BASERELOC) advertise DYNAMIC_BASE while
+ * pointing BASERELOC into uninitialized data or an empty block; Windows
+ * keeps such images at their preferred ImageBase instead of relocating
+ * them without applying relocations.
+ */
+static BOOL has_valid_base_relocs( int fd, const struct pe_image_info *image_info )
+{
+    static const SIZE_T sector_align = 0x1ff;
+    SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
+    IMAGE_DOS_HEADER dos;
+    union
+    {
+        IMAGE_NT_HEADERS32 nt32;
+        IMAGE_NT_HEADERS64 nt64;
+    } nt;
+    IMAGE_DATA_DIRECTORY rel_dir = { 0, 0 };
+    IMAGE_SECTION_HEADER *sec = NULL;
+    DWORD num_sections, opt_size, i;
+    off_t sec_pos;
+    BOOL ret = TRUE;
+
+    if (image_info->wine_builtin) return TRUE;
+    if (pread( fd, &dos, sizeof(dos), 0 ) != sizeof(dos)) return TRUE;
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE) return TRUE;
+    if (pread( fd, &nt.nt32, sizeof(nt.nt32), dos.e_lfanew ) != sizeof(nt.nt32)) return TRUE;
+    if (nt.nt32.Signature != IMAGE_NT_SIGNATURE) return TRUE;
+
+    switch (nt.nt32.OptionalHeader.Magic)
+    {
+    case IMAGE_NT_OPTIONAL_HDR32_MAGIC:
+        if (nt.nt32.OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC)
+            rel_dir = nt.nt32.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        break;
+    case IMAGE_NT_OPTIONAL_HDR64_MAGIC:
+        if (pread( fd, &nt.nt64, sizeof(nt.nt64), dos.e_lfanew ) != sizeof(nt.nt64)) return TRUE;
+        if (nt.nt64.OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC)
+            rel_dir = nt.nt64.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        break;
+    default:
+        return TRUE;
+    }
+
+    if (!rel_dir.VirtualAddress || !rel_dir.Size)
+    {
+        if (image_info->machine == IMAGE_FILE_MACHINE_I386 &&
+            image_info->contains_code &&
+            !(image_info->image_charact & IMAGE_FILE_DLL))
+            return FALSE;
+        return TRUE;
+    }
+
+    if (rel_dir.Size < sizeof(IMAGE_BASE_RELOCATION) ||
+        rel_dir.VirtualAddress >= image_info->map_size ||
+        rel_dir.Size > image_info->map_size - rel_dir.VirtualAddress)
+        return FALSE;
+
+    if (rel_dir.VirtualAddress + sizeof(IMAGE_BASE_RELOCATION) <= image_info->header_size)
+    {
+        IMAGE_BASE_RELOCATION block;
+        return pread( fd, &block, sizeof(block), rel_dir.VirtualAddress ) == sizeof(block) &&
+               block.SizeOfBlock >= sizeof(IMAGE_BASE_RELOCATION) &&
+               block.SizeOfBlock <= rel_dir.Size &&
+               block.VirtualAddress < image_info->map_size;
+    }
+
+    num_sections = nt.nt32.FileHeader.NumberOfSections;
+    opt_size = nt.nt32.FileHeader.SizeOfOptionalHeader;
+    if (!num_sections || num_sections > 96) return TRUE;
+
+    sec_pos = (off_t)dos.e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + opt_size;
+    if (!(sec = malloc( num_sections * sizeof(*sec) ))) return TRUE;
+    if (pread( fd, sec, num_sections * sizeof(*sec), sec_pos ) != (ssize_t)(num_sections * sizeof(*sec)))
+    {
+        free( sec );
+        return TRUE;
+    }
+
+    ret = FALSE;
+    for (i = 0; i < num_sections; i++)
+    {
+        SIZE_T map_size = sec[i].Misc.VirtualSize ?
+            ROUND_SIZE( 0, sec[i].Misc.VirtualSize, align_mask ) :
+            ROUND_SIZE( 0, sec[i].SizeOfRawData, align_mask );
+        SIZE_T file_start, file_size, rel_offset;
+        IMAGE_BASE_RELOCATION block;
+
+        if (rel_dir.VirtualAddress < sec[i].VirtualAddress ||
+            rel_dir.VirtualAddress - sec[i].VirtualAddress >= map_size)
+            continue;
+
+        if (!sec[i].PointerToRawData || !sec[i].SizeOfRawData)
+            break;
+
+        file_start = sec[i].PointerToRawData & ~sector_align;
+        file_size = ROUND_SIZE( sec[i].PointerToRawData, sec[i].SizeOfRawData, sector_align );
+        if (file_size > map_size) file_size = map_size;
+
+        rel_offset = rel_dir.VirtualAddress - sec[i].VirtualAddress;
+        if (rel_offset + sizeof(block) > file_size)
+            break;
+
+        if (pread( fd, &block, sizeof(block), file_start + rel_offset ) == sizeof(block) &&
+            block.SizeOfBlock >= sizeof(IMAGE_BASE_RELOCATION) &&
+            block.SizeOfBlock <= rel_dir.Size &&
+            block.VirtualAddress < image_info->map_size)
+        {
+            ret = TRUE;
+        }
+        break;
+    }
+
+    free( sec );
+    return ret;
+}
+
+
+/***********************************************************************
  *             virtual_map_image
  *
  * Map a PE image section into memory.
@@ -3609,12 +3731,22 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
         !pe_mapping->image.map_addr &&
         (pe_mapping->image.image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated))
     {
-        SERVER_START_REQ( get_image_map_address )
+        if (!has_valid_base_relocs( unix_fd, &pe_mapping->image ))
         {
-            req->handle = wine_server_obj_handle( mapping );
-            if (!wine_server_call( req )) pe_mapping->image.map_addr = reply->addr;
+            TRACE_(module)( "%s has no valid base relocations, keeping preferred ImageBase\n",
+                            debugstr_us( &pe_mapping->nt_name ));
+            pe_mapping->image.image_flags &= ~IMAGE_FLAGS_ImageDynamicallyRelocated;
+            pe_mapping->image.dll_charact &= ~IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
         }
-        SERVER_END_REQ;
+        else
+        {
+            SERVER_START_REQ( get_image_map_address )
+            {
+                req->handle = wine_server_obj_handle( mapping );
+                if (!wine_server_call( req )) pe_mapping->image.map_addr = reply->addr;
+            }
+            SERVER_END_REQ;
+        }
     }
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
