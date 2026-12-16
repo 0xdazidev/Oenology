@@ -135,6 +135,7 @@ enum macdrv_window_messages
     WM_MACDRV_SET_WIN_REGION = WM_WINE_FIRST_DRIVER_MSG,
     WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS,
     WM_MACDRV_CREATE_REMOTE_LAYER,
+    WM_MACDRV_UPDATE_REMOTE_LAYER,
     WM_MACDRV_RELEASE_REMOTE_LAYER,
     WM_MACDRV_INACTIVE_WINDOW_COMMAND,
 };
@@ -254,6 +255,9 @@ struct macdrv_client_surface
     struct client_surface   client;
     WineContentView        *cocoa_view;
     WineMetalSwapChain_id   metal_swapchain;
+    HWND                    remote_toplevel;
+    RECT                    remote_rect;
+    bool                    remote_visible;
 };
 
 extern struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client);

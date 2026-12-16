@@ -1158,6 +1158,39 @@ static void macdrv_client_surface_update(struct client_surface *client)
 
     TRACE("%s\n", debugstr_client_surface(client));
 
+    if (surface->remote_toplevel && surface->metal_swapchain)
+    {
+        bool visible = !!NtUserIsWindowVisible(hwnd);
+        bool toplevel_changed = (toplevel != surface->remote_toplevel);
+        bool rect_changed = !EqualRect(&client->monitor_rect, &surface->remote_rect);
+        bool size_changed = (client->monitor_rect.right - client->monitor_rect.left !=
+                             surface->remote_rect.right - surface->remote_rect.left) ||
+                            (client->monitor_rect.bottom - client->monitor_rect.top !=
+                             surface->remote_rect.bottom - surface->remote_rect.top);
+        bool visible_changed = (visible != surface->remote_visible);
+
+        if (size_changed)
+        {
+            CGRect bounds = CGRectMake(0, 0,
+                                       client->monitor_rect.right - client->monitor_rect.left,
+                                       client->monitor_rect.bottom - client->monitor_rect.top);
+            macdrv_swapchain_set_bounds(surface->metal_swapchain, bounds);
+        }
+        if (toplevel_changed)
+        {
+            surface->remote_toplevel = toplevel;
+            macdrv_swapchain_set_target(surface->metal_swapchain, toplevel, hwnd);
+        }
+        else if (rect_changed || visible_changed)
+        {
+            macdrv_swapchain_update_remote_layer(surface->metal_swapchain);
+        }
+
+        surface->remote_rect = client->monitor_rect;
+        surface->remote_visible = visible;
+        return;
+    }
+
     if (!(data = get_win_data(toplevel))) return;
     macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(client->monitor_rect));
     macdrv_set_view_superview(surface->cocoa_view, toplevel == hwnd ? NULL : data->client_view, data->cocoa_window, NULL, NULL);
@@ -1216,27 +1249,42 @@ struct client_surface *macdrv_CreateClientSurface(HWND hwnd, int pixel_format, B
 bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_surface *surface)
 {
     HWND hwnd = surface->client.hwnd;
+    HWND toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
     struct macdrv_win_data *data;
 
     if (surface->metal_swapchain) return true;
 
     if ((data = get_win_data(hwnd)))
     {
+        bool local_toplevel = (toplevel == hwnd);
         release_win_data(data);
-        surface->metal_swapchain = macdrv_create_view_swapchain(surface->cocoa_view);
+        if (!local_toplevel && toplevel && (data = get_win_data(toplevel)))
+        {
+            local_toplevel = (data->cocoa_window != NULL);
+            release_win_data(data);
+        }
+        if (local_toplevel)
+        {
+            surface->metal_swapchain = macdrv_create_view_swapchain(surface->cocoa_view);
+            return surface->metal_swapchain != NULL;
+        }
     }
-    else
+
+    if (!toplevel) return false;
+
     {
         RECT rect;
-
-        if (NtUserGetAncestor(hwnd, GA_ROOT) != hwnd)
-        {
-            FIXME("Cross-process child window Metal swapchains are not implemented\n");
-            return false;
-        }
+        CGRect bounds;
 
         if (!NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI))) return false;
-        surface->metal_swapchain = macdrv_create_offscreen_swapchain(hwnd, cgrect_from_rect(rect));
+        bounds = CGRectMake(0, 0, rect.right - rect.left, rect.bottom - rect.top);
+        surface->metal_swapchain = macdrv_create_offscreen_swapchain(toplevel, hwnd, bounds);
+        if (surface->metal_swapchain)
+        {
+            surface->remote_toplevel = toplevel;
+            surface->remote_rect = surface->client.monitor_rect;
+            surface->remote_visible = !!NtUserIsWindowVisible(hwnd);
+        }
     }
 
     return surface->metal_swapchain != NULL;
@@ -1591,6 +1639,58 @@ void macdrv_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags)
 }
 
 
+static BOOL get_remote_layer_frame(HWND toplevel, HWND child, RECT *rect, BOOL *hidden)
+{
+    UINT dpi = NtUserGetWinMonitorDpi(toplevel, MDT_RAW_DPI);
+    RECT top_visible = {0}, child_client = {0};
+    BOOL ok_top = FALSE, ok_child = FALSE;
+
+    if (!child || child == toplevel)
+    {
+        SetRectEmpty(rect);
+        *hidden = FALSE;
+        return TRUE;
+    }
+
+    SERVER_START_REQ(get_window_rectangles)
+    {
+        req->handle = wine_server_user_handle(toplevel);
+        req->relative = COORDS_SCREEN;
+        req->dpi = dpi;
+        if ((ok_top = !wine_server_call(req)))
+        {
+            top_visible.left = reply->visible.left;
+            top_visible.top = reply->visible.top;
+            top_visible.right = reply->visible.right;
+            top_visible.bottom = reply->visible.bottom;
+        }
+    }
+    SERVER_END_REQ;
+
+    SERVER_START_REQ(get_window_rectangles)
+    {
+        req->handle = wine_server_user_handle(child);
+        req->relative = COORDS_SCREEN;
+        req->dpi = dpi;
+        if ((ok_child = !wine_server_call(req)))
+        {
+            child_client.left = reply->client.left;
+            child_client.top = reply->client.top;
+            child_client.right = reply->client.right;
+            child_client.bottom = reply->client.bottom;
+        }
+    }
+    SERVER_END_REQ;
+
+    if (!ok_top || !ok_child) return FALSE;
+
+    OffsetRect(&child_client, -top_visible.left, -top_visible.top);
+    *rect = child_client;
+    *hidden = !NtUserIsWindowVisible(child) || IsRectEmpty(&child_client);
+    return TRUE;
+}
+
+
 /**********************************************************************
  *              WindowMessage   (MACDRV.@)
  */
@@ -1617,13 +1717,34 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         perform_inactive_window_command(hwnd, wp, lp);
         return 0;
     case WM_MACDRV_CREATE_REMOTE_LAYER:
-        if ((data = get_win_data(hwnd)))
+    case WM_MACDRV_UPDATE_REMOTE_LAYER:
+    {
+        HWND child = wp ? (HWND)wp : hwnd;
+        BOOL is_child = (child != hwnd);
+        RECT frame_rect = {0};
+        BOOL hidden = FALSE;
+
+        if (!is_child || get_remote_layer_frame(hwnd, child, &frame_rect, &hidden))
         {
-            TRACE("WM_MACDRV_CREATE_REMOTE_LAYER context_id %u\n", (unsigned int)lp);
-            if (data->cocoa_window) macdrv_window_create_ca_layer_host_view(data->cocoa_window, (unsigned int)lp);
-            release_win_data(data);
+            if ((data = get_win_data(hwnd)))
+            {
+                TRACE("%s child %p context_id %u rect %s hidden %u\n",
+                      msg == WM_MACDRV_CREATE_REMOTE_LAYER ? "WM_MACDRV_CREATE_REMOTE_LAYER" : "WM_MACDRV_UPDATE_REMOTE_LAYER",
+                      child, (unsigned int)lp, wine_dbgstr_rect(&frame_rect), hidden);
+                if (data->cocoa_window)
+                {
+                    if (msg == WM_MACDRV_CREATE_REMOTE_LAYER)
+                        macdrv_window_create_ca_layer_host_view(data->cocoa_window, (unsigned int)lp,
+                                                                cgrect_from_rect(frame_rect), is_child, hidden);
+                    else
+                        macdrv_window_update_ca_layer_host_view(data->cocoa_window, (unsigned int)lp,
+                                                                cgrect_from_rect(frame_rect), is_child, hidden);
+                }
+                release_win_data(data);
+            }
         }
         return 0;
+    }
     case WM_MACDRV_RELEASE_REMOTE_LAYER:
         if ((data = get_win_data(hwnd)))
         {
@@ -1639,15 +1760,21 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 
-void macdrv_create_remote_layer(void* hwnd_ptr, unsigned int context_id)
+void macdrv_create_remote_layer(void *toplevel_ptr, void *hwnd_ptr, unsigned int context_id)
 {
-    NtUserPostMessage((HWND)hwnd_ptr, WM_MACDRV_CREATE_REMOTE_LAYER, 0, context_id);
+    NtUserPostMessage((HWND)toplevel_ptr, WM_MACDRV_CREATE_REMOTE_LAYER, (WPARAM)hwnd_ptr, context_id);
 }
 
 
-void macdrv_release_remote_layer(void* hwnd_ptr, unsigned int context_id)
+void macdrv_update_remote_layer(void *toplevel_ptr, void *hwnd_ptr, unsigned int context_id)
 {
-    NtUserPostMessage((HWND)hwnd_ptr, WM_MACDRV_RELEASE_REMOTE_LAYER, 0, context_id);
+    NtUserPostMessage((HWND)toplevel_ptr, WM_MACDRV_UPDATE_REMOTE_LAYER, (WPARAM)hwnd_ptr, context_id);
+}
+
+
+void macdrv_release_remote_layer(void *toplevel_ptr, unsigned int context_id)
+{
+    NtUserPostMessage((HWND)toplevel_ptr, WM_MACDRV_RELEASE_REMOTE_LAYER, 0, context_id);
 }
 
 
