@@ -1021,7 +1021,12 @@ static NTSTATUS set_volume_info( struct volume *volume, struct dos_drive *drive,
         get_filesystem_serial( volume );
     }
     if (label && label[0] && !volume->label[0])
-        RtlMultiByteToUnicodeN(volume->label, ARRAY_SIZE(volume->label), NULL, label, strlen(label)+1);
+    {
+        ULONG label_bytes = 0;
+        RtlUTF8ToUnicodeN( volume->label, sizeof(volume->label) - sizeof(WCHAR),
+                           &label_bytes, label, strlen(label) );
+        volume->label[label_bytes / sizeof(WCHAR)] = 0;
+    }
 
     TRACE("fs_type %#x, label %s, serial %08lx\n", volume->fs_type, debugstr_w(volume->label), volume->serial);
 
@@ -1286,6 +1291,26 @@ NTSTATUS add_dos_device( int letter, const char *udi, const char *unix_device,
 
     EnterCriticalSection( &device_section );
     volume = find_matching_volume( udi, unix_device, mount_point, type );
+
+    if (letter == -1 && mount_point)
+    {
+        LIST_FOR_EACH_ENTRY( drive, &drives_list, struct dos_drive, entry )
+        {
+            if (drive->volume->unix_mount && !strcmp( drive->volume->unix_mount, mount_point ))
+            {
+                if (drive->volume->udi && udi && !strcmp( udi, drive->volume->udi ))
+                {
+                    letter = drive->drive;
+                    goto found;
+                }
+                if (!drive->volume->udi)
+                {
+                    letter = drive->drive;
+                    break;
+                }
+            }
+        }
+    }
 
     if (letter == -1)  /* auto-assign a letter */
     {

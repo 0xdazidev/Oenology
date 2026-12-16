@@ -67,11 +67,13 @@ static void appeared_callback( DADiskRef disk, void *context )
     char device[64];
     CFURLRef volume_url;
     char mount_point[PATH_MAX];
+    char label[256];
+    const char *label_ptr = NULL;
     size_t model_len = 0;
     GUID guid, *guid_ptr = NULL;
     enum device_type type = DEVICE_UNKNOWN;
     struct scsi_info scsi_info = { 0 };
-    BOOL removable = FALSE;
+    BOOL removable = FALSE, internal = TRUE;
     int fd;
 
     if (!dict) return;
@@ -161,6 +163,11 @@ static void appeared_callback( DADiskRef disk, void *context )
 
     if ((ref = CFDictionaryGetValue( dict, CFSTR("DAMediaRemovable") )))
         removable = CFBooleanGetValue( ref );
+    if ((ref = CFDictionaryGetValue( dict, CFSTR("DADeviceInternal") )))
+        internal = CFBooleanGetValue( ref );
+    if ((ref = CFDictionaryGetValue( dict, CFSTR("DAVolumeName") )) &&
+        CFStringGetCString( ref, label, sizeof(label), kCFStringEncodingUTF8 ) && label[0])
+        label_ptr = label;
 
     if (!access( device, R_OK ) &&
         (fd = open( device, O_RDONLY )) >= 0)
@@ -180,9 +187,11 @@ static void appeared_callback( DADiskRef disk, void *context )
     }
 
     if (removable)
-        queue_device_op( ADD_DOS_DEVICE, device, device, mount_point, type, guid_ptr, NULL, NULL, &scsi_info );
-    else
-        if (guid_ptr) queue_device_op( ADD_VOLUME, device, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, NULL, NULL, &scsi_info );
+        queue_device_op( ADD_DOS_DEVICE, device, device, mount_point, type, guid_ptr, NULL, label_ptr, &scsi_info );
+    else if (!internal && strcmp( mount_point, "/" ))
+        queue_device_op( ADD_DOS_DEVICE, device, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, NULL, label_ptr, &scsi_info );
+    else if (guid_ptr)
+        queue_device_op( ADD_VOLUME, device, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, NULL, label_ptr, &scsi_info );
 
 done:
     CFRelease( dict );

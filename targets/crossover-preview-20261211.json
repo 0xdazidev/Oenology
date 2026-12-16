@@ -9,7 +9,8 @@
     "win32u/win32u.so:win32u.so",
     "winevulkan/winevulkan.so:winevulkan.so",
     "winemac.drv/winemac.so:winemac.so",
-    "winecoreaudio.drv/winecoreaudio.so:winecoreaudio.so"
+    "winecoreaudio.drv/winecoreaudio.so:winecoreaudio.so",
+    "mountmgr.sys/mountmgr.so:mountmgr.so"
   ],
   "pe_modules": [
     "kernel32/x86_64-windows/kernel32.dll:kernel32.dll",
