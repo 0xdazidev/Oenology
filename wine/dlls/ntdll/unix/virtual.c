@@ -3200,6 +3200,69 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
 }
 
 
+#ifdef __x86_64__
+/***********************************************************************
+ *           patch_wow64_heavens_gate
+ *
+ * Rewrite hardcoded Windows WoW64 Heaven's Gate CS selectors (0x33/0x23)
+ * in ReWolf wow64ext trampolines to the host macOS/Rosetta 2 selectors.
+ */
+static void patch_wow64_heavens_gate( char *base, const IMAGE_NT_HEADERS *nt,
+                                      const IMAGE_SECTION_HEADER *sec, SIZE_T total_size,
+                                      const UNICODE_STRING *nt_name )
+{
+    static const BYTE x64_start_sig[12] = { 0x6a, 0x33, 0xe8, 0x00, 0x00, 0x00, 0x00,
+                                            0x83, 0x04, 0x24, 0x05, 0xcb };
+    static const BYTE x64_end_sig[18]   = { 0xe8, 0x00, 0x00, 0x00, 0x00,
+                                            0xc7, 0x44, 0x24, 0x04, 0x23, 0x00, 0x00, 0x00,
+                                            0x83, 0x04, 0x24, 0x0d, 0xcb };
+    USHORT cs64 = 0, cs32 = 0;
+    unsigned int i, patched_start = 0, patched_end = 0;
+
+    get_wow64_cs_selectors( &cs64, &cs32 );
+    if (!cs64 || !cs32 || (cs64 == 0x33 && cs32 == 0x23) || cs64 > 0x7f)
+        return;
+
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        SIZE_T va, len, off;
+        BYTE *p;
+
+        if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        va = sec[i].VirtualAddress;
+        len = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+        if (va >= total_size || !len) continue;
+        if (len > total_size - va) len = total_size - va;
+        if (len < sizeof(x64_start_sig)) continue;
+
+        p = (BYTE *)(base + va);
+        for (off = 0; off + sizeof(x64_start_sig) <= len; off++)
+        {
+            if (p[off] == 0x6a && p[off + 1] == 0x33 &&
+                !memcmp( p + off, x64_start_sig, sizeof(x64_start_sig) ))
+            {
+                p[off + 1] = (BYTE)cs64;
+                patched_start++;
+                off += sizeof(x64_start_sig) - 1;
+            }
+            else if (p[off] == 0xe8 && off + sizeof(x64_end_sig) <= len &&
+                     !memcmp( p + off, x64_end_sig, sizeof(x64_end_sig) ))
+            {
+                UINT sel32 = cs32;
+                memcpy( p + off + 9, &sel32, sizeof(sel32) );
+                patched_end++;
+                off += sizeof(x64_end_sig) - 1;
+            }
+        }
+    }
+
+    if (patched_start || patched_end)
+        FIXME_(module)( "Rewrote %u/%u WoW64 Heaven's Gate CS selectors in %s (0x33->%#x, 0x23->%#x)\n",
+                        patched_start, patched_end, debugstr_us(nt_name), cs64, cs32 );
+}
+#endif
+
+
 /***********************************************************************
  *           map_image_into_view
  *
@@ -3412,6 +3475,13 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                 rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );
         }
     }
+
+#ifdef __x86_64__
+    if (is_wow64() && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_I386)
+    {
+        patch_wow64_heavens_gate( ptr, nt, sec, total_size, nt_name );
+    }
+#endif
 
     /* set the image protections */
 

@@ -96,6 +96,12 @@ static BOOL sequoia_or_later = FALSE;
 
 static USHORT cs32_sel;  /* selector for %cs in 32-bit mode */
 static USHORT cs64_sel;  /* selector for %cs in 64-bit mode */
+
+void get_wow64_cs_selectors( USHORT *cs64, USHORT *cs32 )
+{
+    if (cs64) *cs64 = cs64_sel;
+    if (cs32) *cs32 = cs32_sel;
+}
 static USHORT ds64_sel;  /* selector for %ds/%es/%ss in 64-bit mode */
 static USHORT fs32_sel;  /* selector for %fs in 32-bit mode */
 

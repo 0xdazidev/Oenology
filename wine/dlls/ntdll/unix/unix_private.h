@@ -372,6 +372,9 @@ extern NTSTATUS signal_alloc_thread( TEB *teb );
 extern void signal_free_thread( TEB *teb );
 extern void signal_disable_syscall_dispatch(void);
 extern void signal_init_process( TEB *teb );
+#ifdef __x86_64__
+extern void get_wow64_cs_selectors( USHORT *cs64, USHORT *cs32 );
+#endif
 extern void DECLSPEC_NORETURN signal_start_thread( PRTL_THREAD_START_ROUTINE entry, void *arg, TEB *teb );
 extern void wwace_compat_init( BOOL is_rosetta );
 extern BOOL wwace_try_recover( int signal, siginfo_t *siginfo, void *context );
