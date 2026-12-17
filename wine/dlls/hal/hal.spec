@@ -16,6 +16,7 @@
 @ stdcall -fastcall -arch=i386 KfAcquireSpinLock(ptr)
 @ stdcall -fastcall -arch=arm,arm64,i386 KfLowerIrql(long)
 @ stdcall -fastcall -arch=arm,arm64,i386 KfRaiseIrql(long)
+@ stdcall -arch=x86_64 KfRaiseIrql(long)
 @ stdcall -fastcall -arch=i386 KfReleaseSpinLock(ptr long)
 @ stub HalAcquireDisplayOwnership
 @ stub HalAdjustResourceList
@@ -49,7 +50,7 @@
 @ stub HalRequestIpi
 @ stub HalReturnToFirmware
 @ stub HalSetBusData
-@ stub HalSetBusDataByOffset
+@ stdcall HalSetBusDataByOffset(long long long ptr long long)
 @ stub HalSetDisplayParameters
 @ stub HalSetEnvironmentVariable
 @ stub HalSetProfileInterval
@@ -71,6 +72,7 @@
 @ stdcall -arch=i386 KeAcquireSpinLock(ptr ptr)
 @ stub KeFlushWriteBuffer
 @ stdcall -arch=arm,arm64,i386 KeGetCurrentIrql()
+@ stdcall -arch=x86_64 KeGetCurrentIrql()
 @ stdcall -arch=x86_64 KeLowerIrql(long) ntoskrnl.exe.KeLowerIrql
 @ stdcall -ret64 KeQueryPerformanceCounter(ptr)
 @ stub KeRaiseIrql

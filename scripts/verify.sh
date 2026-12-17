@@ -39,15 +39,18 @@ verify_modules() (
     while IFS=: read -r entry name; do
         candidate="$artifacts/x86_64-windows/$name"
         reference="$app/$wine_lib/wine/x86_64-windows/$name"
-        [[ -f $candidate && -f $reference ]] || die "Missing Windows module $name"
+        [[ -f $candidate ]] || die "Missing Windows module $name"
         "$llvm_readobj" --file-headers --coff-imports "$candidate" > "$temp/headers"
         /usr/bin/grep -Fq 'Machine: IMAGE_FILE_MACHINE_AMD64' "$temp/headers" ||
             die "$name must be AMD64"
         while IFS= read -r dependency; do
-            [[ -f $app/$wine_lib/wine/x86_64-windows/$dependency ]] ||
+            [[ -f $app/$wine_lib/wine/x86_64-windows/$dependency ||
+               -f $artifacts/x86_64-windows/$dependency ]] ||
                 die "$name imports missing $dependency"
-        done < <(/usr/bin/awk '/^  Name: .*\.dll$/ {print tolower($2)}' "$temp/headers")
-        if [[ $name == ntoskrnl.exe ]]; then
+        done < <(/usr/bin/awk '/^  Name: .*\.(dll|exe|sys)$/ {print tolower($2)}' "$temp/headers")
+        if [[ ! -f $reference ]]; then
+            continue
+        elif [[ $name == ntoskrnl.exe || $name == hal.dll || $name == ndis.sys ]]; then
             pe_exports "$reference" 0 > "$temp/reference"
             pe_exports "$candidate" 0 > "$temp/candidate"
             [[ -z $(/usr/bin/comm -23 "$temp/reference" "$temp/candidate") ]] ||

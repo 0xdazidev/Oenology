@@ -27,10 +27,13 @@ check_closed() {
 }
 
 copy_modules() {
-    local mode=$1 directory=$2 rows=$3 target_app=$4 entry name installed
+    local mode=$1 directory=$2 rows=$3 target_app=$4 entry name installed target_dir
+    target_dir="$target_app/$wine_lib/wine/$directory"
+    [[ -d $target_dir && ! -L $target_dir ]] || die "Unexpected module directory $target_dir"
     while IFS=: read -r entry name; do
-        installed="$target_app/$wine_lib/wine/$directory/$name"
-        [[ -f $installed && ! -L $installed ]] || die "Unexpected module path $installed"
+        installed="$target_dir/$name"
+        [[ ! -L $installed && ( ! -e $installed || -f $installed ) ]] ||
+            die "Unexpected module path $installed"
         /usr/bin/install -m "$mode" "$artifacts/$directory/$name" "$installed"
         [[ $(hash_file "$installed") == "$(hash_file "$artifacts/$directory/$name")" ]] ||
             die "Module verification failed for $name"

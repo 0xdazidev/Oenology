@@ -19,6 +19,9 @@
     "powrprof/x86_64-windows/powrprof.dll:powrprof.dll",
     "ntoskrnl.exe/x86_64-windows/ntoskrnl.exe:ntoskrnl.exe",
     "hal/x86_64-windows/hal.dll:hal.dll",
+    "ndis.sys/x86_64-windows/ndis.sys:ndis.sys",
+    "fwpkclnt.sys/x86_64-windows/fwpkclnt.sys:fwpkclnt.sys",
+    "wdfldr.sys/x86_64-windows/wdfldr.sys:wdfldr.sys",
     "mountmgr.sys/x86_64-windows/mountmgr.sys:mountmgr.sys",
     "user32/x86_64-windows/user32.dll:user32.dll"
   ]

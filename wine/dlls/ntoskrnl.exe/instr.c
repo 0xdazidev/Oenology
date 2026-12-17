@@ -23,12 +23,8 @@
 
 #include <stdarg.h>
 
-#include "windef.h"
-#include "winbase.h"
-#include "winternl.h"
-#include "ddk/wdm.h"
+#include "ntoskrnl_private.h"
 #include "excpt.h"
-#include "wine/debug.h"
 
 #define KSHARED_USER_DATA_PAGE_SIZE 0x1000
 
@@ -772,7 +768,7 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
             TRACE( "mov cr%u,%s at %Ix\n", reg, reg_names[rm], context->Rip );
             switch (reg)
             {
-            case 0: *data = 0x10; break; /* FIXME: set more bits ? */
+            case 0: *data = CR0_PE|CR0_ET|CR0_NE|CR0_WP|CR0_AM|CR0_PG; break;
             case 2: *data = 0; break;
             case 3: *data = 0; break;
             case 4: *data = query_host_cr4_baseline(); break;
@@ -840,6 +836,14 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
             default: return ExceptionContinueSearch;
             }
             context->Rip += prefixlen + 3;
+            return ExceptionContinueExecution;
+        }
+        case 0x30: /* wrmsr */
+        {
+            ULONG reg = context->Rcx;
+            ULONG64 val = ((ULONG64)(ULONG)context->Rdx << 32) | (ULONG)context->Rax;
+            FIXME("wrmsr reg %#lx val %#I64x, ignoring.\n", reg, val);
+            context->Rip += prefixlen + 2;
             return ExceptionContinueExecution;
         }
         case 0x32: /* rdmsr */
@@ -943,6 +947,125 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
         break;  /* Unable to emulate it */
     }
 
+    case 0xf6: /* test Eb, Ib (/0, /1) */
+    case 0xf7: /* test Ev, Iz (/0, /1) */
+    {
+        int reg_op = (instr[1] >> 3) & 7;
+        if (reg_op == 0 || reg_op == 1)
+        {
+            unsigned int data_size = (*instr == 0xf7) ? get_op_size( long_op, rex ) : 1;
+            unsigned int imm_size = (*instr == 0xf7) ? (long_op ? 4 : 2) : 1;
+            BYTE *data = INSTR_GetOperandAddr( context, instr + 1, prefixlen + 1 + imm_size,
+                                               long_addr, rex, segprefix, &len );
+            SIZE_T offset = data - user_shared_data;
+
+            if (offset <= KSHARED_USER_DATA_PAGE_SIZE - data_size)
+            {
+                ULONGLONG val = 0, imm = 0, res;
+                DWORD eflags = context->EFlags & ~(0x001 | 0x004 | 0x010 | 0x040 | 0x080 | 0x800);
+                BYTE pbyte;
+
+                TRACE("USD test offset %#x size %u at %p.\n", (unsigned int)offset, data_size, (void *)context->Rip);
+                memcpy( &val, wine_user_shared_data + offset, data_size );
+                if (imm_size == 1) imm = instr[1 + len];
+                else if (imm_size == 2) imm = *(WORD *)(instr + 1 + len);
+                else imm = (ULONGLONG)(LONGLONG)*(INT *)(instr + 1 + len);
+                if (data_size < 8) imm &= ((1ULL << (data_size * 8)) - 1);
+
+                res = val & imm;
+                if (!res) eflags |= 0x040; /* ZF */
+                if (res & (1ULL << (data_size * 8 - 1))) eflags |= 0x080; /* SF */
+                pbyte = (BYTE)res;
+                pbyte ^= pbyte >> 4;
+                pbyte ^= pbyte >> 2;
+                pbyte ^= pbyte >> 1;
+                if (!(pbyte & 1)) eflags |= 0x004; /* PF */
+
+                context->EFlags = eflags;
+                context->Rip += prefixlen + 1 + len + imm_size;
+                return ExceptionContinueExecution;
+            }
+        }
+        break;
+    }
+
+    case 0x80: /* cmp Eb, Ib (/7) */
+    case 0x81: /* cmp Ev, Iz (/7) */
+    case 0x83: /* cmp Ev, Ib (/7) */
+    {
+        int reg_op = (instr[1] >> 3) & 7;
+        if (reg_op == 7)
+        {
+            unsigned int data_size = (*instr == 0x80) ? 1 : get_op_size( long_op, rex );
+            unsigned int imm_size = (*instr == 0x81) ? (long_op ? 4 : 2) : 1;
+            BYTE *data = INSTR_GetOperandAddr( context, instr + 1, prefixlen + 1 + imm_size,
+                                               long_addr, rex, segprefix, &len );
+            SIZE_T offset = data - user_shared_data;
+
+            if (offset <= KSHARED_USER_DATA_PAGE_SIZE - data_size)
+            {
+                ULONGLONG val = 0, imm = 0, res, mask, sign_bit;
+                DWORD eflags = context->EFlags & ~(0x001 | 0x004 | 0x010 | 0x040 | 0x080 | 0x800);
+                BYTE pbyte;
+
+                TRACE("USD cmp offset %#x size %u at %p.\n", (unsigned int)offset, data_size, (void *)context->Rip);
+                memcpy( &val, wine_user_shared_data + offset, data_size );
+                if (imm_size == 1)
+                    imm = (*instr == 0x83) ? (ULONGLONG)(LONGLONG)(signed char)instr[1 + len] : instr[1 + len];
+                else if (imm_size == 2)
+                    imm = *(WORD *)(instr + 1 + len);
+                else
+                    imm = (ULONGLONG)(LONGLONG)*(INT *)(instr + 1 + len);
+
+                mask = (data_size == 8) ? ~0ULL : ((1ULL << (data_size * 8)) - 1);
+                sign_bit = 1ULL << (data_size * 8 - 1);
+                val &= mask;
+                imm &= mask;
+                res = (val - imm) & mask;
+
+                if (val < imm) eflags |= 0x001; /* CF */
+                if (!res) eflags |= 0x040; /* ZF */
+                if (res & sign_bit) eflags |= 0x080; /* SF */
+                if (((val ^ imm) & (val ^ res)) & sign_bit) eflags |= 0x800; /* OF */
+                if (((val ^ imm ^ res) & 0x10)) eflags |= 0x010; /* AF */
+                pbyte = (BYTE)res;
+                pbyte ^= pbyte >> 4;
+                pbyte ^= pbyte >> 2;
+                pbyte ^= pbyte >> 1;
+                if (!(pbyte & 1)) eflags |= 0x004; /* PF */
+
+                context->EFlags = eflags;
+                context->Rip += prefixlen + 1 + len + imm_size;
+                return ExceptionContinueExecution;
+            }
+        }
+        break;
+    }
+
+    case 0xe4: /* in al, imm8 */
+        context->Rax = (context->Rax & ~0xffULL) | 0xff;
+        context->Rip += prefixlen + 2;
+        return ExceptionContinueExecution;
+    case 0xe5: /* in ax/eax, imm8 */
+        context->Rax = long_op ? 0xffffffff : ((context->Rax & ~0xffffULL) | 0xffff);
+        context->Rip += prefixlen + 2;
+        return ExceptionContinueExecution;
+    case 0xe6: /* out imm8, al */
+    case 0xe7: /* out imm8, ax/eax */
+        context->Rip += prefixlen + 2;
+        return ExceptionContinueExecution;
+    case 0xec: /* in al, dx */
+        context->Rax = (context->Rax & ~0xffULL) | 0xff;
+        context->Rip += prefixlen + 1;
+        return ExceptionContinueExecution;
+    case 0xed: /* in ax/eax, dx */
+        context->Rax = long_op ? 0xffffffff : ((context->Rax & ~0xffffULL) | 0xffff);
+        context->Rip += prefixlen + 1;
+        return ExceptionContinueExecution;
+    case 0xee: /* out dx, al */
+    case 0xef: /* out dx, ax/eax */
+        context->Rip += prefixlen + 1;
+        return ExceptionContinueExecution;
     case 0xfa: /* cli */
     case 0xfb: /* sti */
         context->Rip += prefixlen + 1;
@@ -962,6 +1085,20 @@ LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
 {
     EXCEPTION_RECORD *record = ptrs->ExceptionRecord;
     CONTEXT *context = ptrs->ContextRecord;
+
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        (context->Rip == KERNEL_DRIVER_RET_SENTINEL ||
+         record->ExceptionInformation[1] == KERNEL_DRIVER_RET_SENTINEL))
+    {
+        struct driver_ret_frame *frame = driver_ret_tls_index != TLS_OUT_OF_INDEXES
+                                         ? TlsGetValue( driver_ret_tls_index ) : NULL;
+        if (frame && frame->ret_rip)
+        {
+            context->Rip = frame->ret_rip;
+            frame->ret_rip = 0;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
 
     if (record->ExceptionCode == EXCEPTION_PRIV_INSTRUCTION ||
         (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&

@@ -1,29 +1,33 @@
+@ stdcall EtwRegister(ptr ptr ptr ptr)
 @ stdcall EtwRegisterClassicProvider(ptr long ptr ptr ptr)
 @ stdcall EtwUnregister(int64)
+@ stdcall EtwWriteTransfer(int64 ptr ptr ptr long ptr)
 @ stdcall -arch=!i386 ExAcquireFastMutex(ptr)
 @ stdcall -fastcall ExAcquireFastMutexUnsafe(ptr)
 @ stdcall ExAcquirePushLockExclusiveEx(ptr long)
 @ stdcall ExAcquirePushLockSharedEx(ptr long)
-@ stub ExAcquireRundownProtection
-@ stub ExAcquireRundownProtectionEx
+@ stdcall -fastcall ExAcquireRundownProtection(ptr)
+@ stdcall -fastcall ExAcquireRundownProtectionEx(ptr long)
+@ stdcall ExEnterCriticalRegionAndAcquireResourceExclusive(ptr)
 @ stdcall ExGetFirmwareEnvironmentVariable(ptr ptr ptr ptr ptr)
-@ stub ExInitializeRundownProtection
+@ stdcall -fastcall ExInitializeRundownProtection(ptr)
 @ stub ExInterlockedAddLargeStatistic
 @ stub ExInterlockedCompareExchange64
 @ stdcall -fastcall -arch=i386 ExInterlockedFlushSList(ptr) NTOSKRNL_ExInterlockedFlushSList
 @ stdcall -fastcall -arch=i386 ExInterlockedPopEntrySList(ptr ptr) NTOSKRNL_ExInterlockedPopEntrySList
 @ stdcall -fastcall -arch=i386 ExInterlockedPushEntrySList (ptr ptr ptr) NTOSKRNL_ExInterlockedPushEntrySList
 @ stdcall ExQueryTimerResolution(ptr ptr ptr)
-@ stub ExReInitializeRundownProtection
+@ stdcall -fastcall ExReInitializeRundownProtection(ptr)
 @ stdcall -arch=!i386 ExReleaseFastMutex(ptr)
 @ stdcall -fastcall ExReleaseFastMutexUnsafe(ptr)
 @ stdcall ExReleasePushLockExclusiveEx(ptr long)
 @ stdcall ExReleasePushLockSharedEx(ptr long)
+@ stdcall ExReleaseResourceAndLeaveCriticalRegion(ptr)
 @ stdcall -fastcall ExReleaseResourceLite(ptr)
-@ stub ExReleaseRundownProtection
-@ stub ExReleaseRundownProtectionEx
-@ stub ExRundownCompleted
-@ stub ExWaitForRundownProtectionRelease
+@ stdcall -fastcall ExReleaseRundownProtection(ptr)
+@ stdcall -fastcall ExReleaseRundownProtectionEx(ptr long)
+@ stdcall -fastcall ExRundownCompleted(ptr)
+@ stdcall -fastcall ExWaitForRundownProtectionRelease(ptr)
 @ stub ExfAcquirePushLockExclusive
 @ stub ExfAcquirePushLockShared
 @ stub ExfInterlockedAddUlong
@@ -60,15 +64,27 @@
 @ stdcall -fastcall KeAcquireInStackQueuedSpinLockAtDpcLevel(ptr ptr)
 @ stdcall -fastcall KeAcquireGuardedMutexUnsafe(ptr)
 @ stdcall -fastcall KeAcquireGuardedMutex(ptr)
+@ stdcall -fastcall KeTryToAcquireGuardedMutex(ptr)
 @ stdcall KeEnterGuardedRegion()
 @ stdcall KeExpandKernelStackAndCallout(ptr ptr long)
 @ stdcall KeExpandKernelStackAndCalloutEx(ptr ptr long long ptr)
+@ stdcall KeGetProcessorIndexFromNumber(ptr)
+@ stdcall KeGetProcessorNumberFromIndex(long ptr)
+@ stdcall KeIpiGenericCall(ptr ptr)
 @ stdcall KeLeaveGuardedRegion()
+@ stdcall KeQueryPrcbAddress(long)
 @ stdcall KeQueryUnbiasedInterruptTime()
 @ stdcall -arch=!i386 KeReleaseInStackQueuedSpinLock(ptr)
 @ stdcall -fastcall KeReleaseInStackQueuedSpinLockFromDpcLevel(ptr)
 @ stdcall -fastcall KeReleaseGuardedMutexUnsafe(ptr)
 @ stdcall -fastcall KeReleaseGuardedMutex(ptr)
+@ stdcall KeRestoreExtendedProcessorState(ptr)
+@ stdcall KeRevertToUserGroupAffinityThread(ptr)
+@ stdcall KeSaveExtendedProcessorState(int64 ptr)
+@ stdcall KeSetSystemGroupAffinityThread(ptr ptr)
+@ stdcall ObDereferenceObjectDeferDelete(ptr)
+@ stdcall FsRtlGetFileNameInformation(ptr long ptr)
+@ stdcall FsRtlReleaseFileNameInformation(ptr)
 @ stub KeSetTimeUpdateNotifyRoutine
 @ stub KefAcquireSpinLockAtDpcLevel
 @ stub KefReleaseSpinLockFromDpcLevel
@@ -87,6 +103,7 @@
 @ stub Kei386EoiHelper
 @ stub Kii386SpinOnSpinLock
 @ stub CcCanIWrite
+@ stdcall CcCoherencyFlushAndPurgeCache(ptr ptr long ptr long)
 @ stub CcCopyRead
 @ stub CcCopyWrite
 @ stub CcDeferWrite
@@ -158,7 +175,7 @@
 @ stdcall ExDeleteResourceLite(ptr)
 @ stub ExDesktopObjectType
 @ stub ExDisableResourceBoostLite
-@ stub ExEnumHandleTable
+@ stdcall ExEnumHandleTable(ptr ptr ptr ptr)
 @ extern ExEventObjectType
 @ stub ExExtendZone
 @ stdcall -fastcall ExfUnblockPushLock(ptr ptr)
@@ -191,7 +208,7 @@
 @ stdcall ExLocalTimeToSystemTime(ptr ptr) RtlLocalTimeToSystemTime
 @ stdcall ExNotifyCallback(ptr ptr ptr)
 @ stub ExQueryPoolBlockSize
-@ stub ExQueueWorkItem
+@ stdcall ExQueueWorkItem(ptr long)
 @ stub ExRaiseAccessViolation
 @ stub ExRaiseDatatypeMisalignment
 @ stub ExRaiseException
@@ -408,7 +425,7 @@
 @ stdcall IoFreeWorkItem(ptr)
 @ stdcall IoGetAttachedDevice(ptr)
 @ stdcall IoGetAttachedDeviceReference(ptr)
-@ stub IoGetBaseFileSystemDeviceObject
+@ stdcall IoGetBaseFileSystemDeviceObject(ptr)
 @ stub IoGetBootDiskInformation
 @ stdcall IoGetConfigurationInformation()
 @ stdcall IoGetCurrentProcess()
@@ -424,14 +441,14 @@
 @ stub IoGetDmaAdapter
 @ stdcall IoGetDriverObjectExtension(ptr ptr)
 @ stub IoGetFileObjectGenericMapping
-@ stub IoGetInitialStack
+@ stdcall IoGetInitialStack()
 @ stub IoGetLowerDeviceObject
 @ stdcall IoGetRelatedDeviceObject(ptr)
 @ stdcall IoGetRequestorProcess(ptr)
 @ stdcall IoGetRequestorProcessId(ptr)
 @ stub IoGetRequestorSessionId
 @ stdcall IoGetStackLimits(ptr ptr)
-@ stub IoGetTopLevelIrp
+@ stdcall IoGetTopLevelIrp()
 @ stdcall IoInitializeIrp(ptr long long)
 @ stdcall IoInitializeRemoveLockEx(ptr long long long long)
 @ stdcall IoInitializeTimer(ptr ptr ptr)
@@ -510,7 +527,7 @@
 @ stdcall IoUnregisterPlugPlayNotification(ptr)
 @ stdcall IoUnregisterShutdownNotification(ptr)
 @ stub IoUpdateShareAccess
-@ stub IoValidateDeviceIoControlAccess
+@ stdcall IoValidateDeviceIoControlAccess(ptr long)
 @ stub IoVerifyPartitionTable
 @ stub IoVerifyVolume
 @ stub IoVolumeDeviceToDosName
@@ -821,10 +838,10 @@
 @ stdcall NtMapViewOfSection(long long ptr long long ptr ptr long long long)
 @ stdcall NtNotifyChangeDirectoryFile(long long ptr ptr ptr ptr long long long)
 @ stdcall NtOpenFile(ptr long ptr ptr long long)
-@ stdcall NtOpenProcess(ptr long ptr ptr)
+@ stdcall NtOpenProcess(ptr long ptr ptr) ntoskrnl_ZwOpenProcess
 @ stdcall NtOpenProcessToken(long long ptr)
 @ stdcall NtOpenProcessTokenEx(long long long ptr)
-@ stdcall NtOpenThread(ptr long ptr ptr)
+@ stdcall NtOpenThread(ptr long ptr ptr) ntoskrnl_ZwOpenThread
 @ stdcall NtOpenThreadToken(long long long ptr)
 @ stdcall NtOpenThreadTokenEx(long long long long ptr)
 @ stdcall NtQueryDirectoryFile(long long ptr ptr ptr ptr long long long ptr long)
@@ -836,7 +853,7 @@
 @ stdcall NtQueryInformationToken(long long ptr long ptr)
 @ stub NtQueryQuotaInformationFile
 @ stdcall NtQuerySecurityObject(long long ptr long ptr)
-@ stdcall NtQuerySystemInformation(long ptr long ptr)
+@ stdcall NtQuerySystemInformation(long ptr long ptr) ntoskrnl_ZwQuerySystemInformation
 @ stdcall NtQuerySystemInformationEx(long ptr long ptr long ptr)
 @ stdcall NtQueryVolumeInformationFile(long ptr ptr long long)
 @ stdcall NtReadFile(long long ptr ptr ptr ptr long ptr ptr)
@@ -929,8 +946,9 @@
 @ stub PsGetCurrentThreadPreviousMode
 @ stdcall PsGetCurrentThreadProcess()
 @ stdcall PsGetCurrentThreadProcessId()
-@ stub PsGetCurrentThreadStackBase
-@ stub PsGetCurrentThreadStackLimit
+@ stdcall PsGetCurrentThreadStackBase()
+@ stdcall PsGetCurrentThreadStackLimit()
+@ stdcall PsGetCurrentThreadTeb()
 @ stub PsGetJobLock
 @ stub PsGetJobSessionId
 @ stub PsGetJobUIRestrictionsClass
@@ -948,7 +966,7 @@
 @ stdcall PsGetProcessSectionBaseAddress(ptr)
 @ stub PsGetProcessSecurityPort
 @ stdcall PsGetProcessSessionId(ptr)
-@ stub PsGetProcessWin32Process
+@ stdcall PsGetProcessWin32Process(ptr)
 @ stub PsGetProcessWin32WindowStation
 @ stdcall -arch=x86_64 PsGetProcessWow64Process(ptr)
 @ stub PsGetThreadFreezeCount
@@ -1480,12 +1498,12 @@
 @ stdcall -private ZwOpenKeyEx(ptr long ptr long) NtOpenKeyEx
 @ stdcall -private ZwOpenKeyTransacted(ptr long ptr long) NtOpenKeyTransacted
 @ stdcall -private ZwOpenKeyTransactedEx(ptr long ptr long long) NtOpenKeyTransactedEx
-@ stdcall -private ZwOpenProcess(ptr long ptr ptr) NtOpenProcess
+@ stdcall -private ZwOpenProcess(ptr long ptr ptr) ntoskrnl_ZwOpenProcess
 @ stdcall -private ZwOpenProcessToken(long long ptr) NtOpenProcessToken
 @ stdcall -private ZwOpenProcessTokenEx(long long long ptr) NtOpenProcessTokenEx
 @ stdcall ZwOpenSection(ptr long ptr) NtOpenSection
 @ stdcall -private ZwOpenSymbolicLinkObject(ptr long ptr) NtOpenSymbolicLinkObject
-@ stdcall -private ZwOpenThread(ptr long ptr ptr) NtOpenThread
+@ stdcall -private ZwOpenThread(ptr long ptr ptr) ntoskrnl_ZwOpenThread
 @ stdcall -private ZwOpenThreadToken(long long long ptr) NtOpenThreadToken
 @ stdcall -private ZwOpenThreadTokenEx(long long long long ptr) NtOpenThreadTokenEx
 @ stdcall -private ZwOpenTimer(ptr long ptr) NtOpenTimer
@@ -1513,10 +1531,10 @@
 @ stdcall -private ZwQuerySecurityObject(long long ptr long ptr) NtQuerySecurityObject
 @ stdcall -private ZwQuerySymbolicLinkObject(long ptr ptr) NtQuerySymbolicLinkObject
 @ stdcall -private ZwQuerySystemEnvironmentValueEx(ptr ptr ptr ptr ptr) NtQuerySystemEnvironmentValueEx
-@ stdcall -private ZwQuerySystemInformation(long ptr long ptr) NtQuerySystemInformation
+@ stdcall -private ZwQuerySystemInformation(long ptr long ptr) ntoskrnl_ZwQuerySystemInformation
 @ stdcall -private ZwQuerySystemInformationEx(long ptr long ptr long ptr) NtQuerySystemInformationEx
 @ stdcall -private ZwQueryTimerResolution(ptr ptr ptr) NtQueryTimerResolution
-@ stdcall ZwQueryValueKey(long ptr long ptr long ptr) NtQueryValueKey
+@ stdcall ZwQueryValueKey(long ptr long ptr long ptr) ntoskrnl_ZwQueryValueKey
 @ stdcall -private ZwQueryVirtualMemory(long ptr long ptr long ptr) NtQueryVirtualMemory
 @ stdcall -private ZwQueryVolumeInformationFile(long ptr ptr long long) NtQueryVolumeInformationFile
 @ stdcall -private ZwReadFile(long long ptr ptr ptr ptr long ptr ptr) NtReadFile

@@ -60,6 +60,12 @@ struct _EPROCESS
     BOOL wow64;
     ULONG session_id;
     char image_name[15];
+#ifdef __x86_64__
+    /* Pad to cover Windows x64 EPROCESS layout so kernel anti-cheat drivers
+     * probing fields such as DebugPort (+0x108/+0x150/+0x308/+0x420/+0x578)
+     * read zeroed memory inside the object rather than adjacent heap data. */
+    BYTE pad_end[0x1000 - 0x7f];
+#endif
 };
 
 struct _KTHREAD
@@ -74,7 +80,24 @@ struct _KTHREAD
 struct _ETHREAD
 {
     struct _KTHREAD kthread;
+#ifdef __x86_64__
+    BYTE pad_start_address[0x450 - sizeof(struct _KTHREAD)];
+    void *start_address;
+    BYTE pad_end[0x1010 - 0x458];
+#endif
 };
+
+#ifdef __x86_64__
+C_ASSERT( sizeof(struct _EPROCESS) == 0x1000 );
+C_ASSERT( offsetof(struct _ETHREAD, start_address) == 0x450 );
+#define KERNEL_DRIVER_RET_SENTINEL ((ULONG_PTR)0xFFFFF80000001000ULL)
+struct driver_ret_frame
+{
+    ULONG_PTR ret_rip;
+    struct driver_ret_frame *prev;
+};
+extern DWORD driver_ret_tls_index;
+#endif
 
 void *alloc_kernel_object( POBJECT_TYPE type, HANDLE handle, SIZE_T size, LONG ref );
 NTSTATUS kernel_object_from_handle( HANDLE handle, POBJECT_TYPE type, void **ret );

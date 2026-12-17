@@ -1,0 +1,8 @@
+MODULE    = fwpkclnt.sys
+IMPORTS   = ntoskrnl
+
+EXTRADLLFLAGS = -Wl,--subsystem,native
+
+SOURCES = \
+	fwpkclnt.sys.spec \
+	main.c

@@ -34,7 +34,7 @@
 @ stub NdisClOpenAddressFamily
 @ stub NdisClRegisterSap
 @ stub NdisCloseAdapter
-@ stub NdisCloseConfiguration
+@ stdcall NdisCloseConfiguration(ptr)
 @ stub NdisCloseFile
 @ stub NdisCmActivateVc
 @ stub NdisCmAddPartyComplete
@@ -216,6 +216,7 @@
 @ stub NdisMatchPdoWithPacket
 @ stub NdisOpenAdapter
 @ stub NdisOpenConfiguration
+@ stdcall NdisOpenConfigurationEx(ptr ptr)
 @ stub NdisOpenConfigurationKeyByIndex
 @ stub NdisOpenConfigurationKeyByName
 @ stub NdisOpenFile
@@ -231,7 +232,7 @@
 @ stub NdisQueryMapRegisterCount
 @ stub NdisQueryPendingIOCount
 @ stub NdisReEnumerateProtocolBindings
-@ stub NdisReadConfiguration
+@ stdcall NdisReadConfiguration(ptr ptr ptr ptr long)
 @ stub NdisReadEisaSlotInformation
 @ stub NdisReadEisaSlotInformationEx
 @ stub NdisReadMcaPosInformation

@@ -231,3 +231,25 @@ CCHAR WINAPI NdisSystemProcessorCount(void)
 
     return si.dwNumberOfProcessors;
 }
+
+NDIS_STATUS WINAPI NdisOpenConfigurationEx( void *config_object, NDIS_HANDLE *config_handle )
+{
+    FIXME( "(%p, %p): stub\n", config_object, config_handle );
+    if (config_handle) *config_handle = NULL;
+    return NDIS_STATUS_FAILURE;
+}
+
+void WINAPI NdisReadConfiguration( NDIS_STATUS *status, void **param_value,
+                                   NDIS_HANDLE config_handle, UNICODE_STRING *keyword,
+                                   ULONG param_type )
+{
+    FIXME( "(%p, %p, %p, %s, %lu): stub\n", status, param_value, config_handle,
+           keyword ? debugstr_w(keyword->Buffer) : "(null)", param_type );
+    if (param_value) *param_value = NULL;
+    if (status) *status = NDIS_STATUS_FAILURE;
+}
+
+void WINAPI NdisCloseConfiguration( NDIS_HANDLE config_handle )
+{
+    FIXME( "(%p): stub\n", config_handle );
+}

@@ -1,0 +1,8 @@
+MODULE    = wdfldr.sys
+IMPORTS   = ntoskrnl
+
+EXTRADLLFLAGS = -Wl,--subsystem,native
+
+SOURCES = \
+	main.c \
+	wdfldr.sys.spec

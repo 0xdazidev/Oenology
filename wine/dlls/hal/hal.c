@@ -164,6 +164,20 @@ void WINAPI WRITE_PORT_ULONG(ULONG *port, ULONG value)
 }
 #endif /* __i386__ || __arm__ || __aarch64__ */
 
+#ifdef __x86_64__
+KIRQL WINAPI KfRaiseIrql(KIRQL NewIrql)
+{
+    FIXME( "(%u) stub!\n", NewIrql );
+    return 0;
+}
+
+KIRQL WINAPI KeGetCurrentIrql(VOID)
+{
+    FIXME( "stub!\n" );
+    return 0;
+}
+#endif
+
 ULONG WINAPI HalGetBusData(BUS_DATA_TYPE BusDataType, ULONG BusNumber, ULONG SlotNumber, PVOID Buffer, ULONG Length)
 {
     FIXME("(%u %lu %lu %p %lu) stub!\n", BusDataType, BusNumber, SlotNumber, Buffer, Length);
@@ -175,6 +189,12 @@ ULONG WINAPI HalGetBusDataByOffset(BUS_DATA_TYPE BusDataType, ULONG BusNumber, U
 {
     FIXME("(%u %lu %lu %p %lu %lu) stub!\n", BusDataType, BusNumber, SlotNumber, Buffer, Offset, Length);
     /* Claim that there is no such bus */
+    return 0;
+}
+
+ULONG WINAPI HalSetBusDataByOffset(BUS_DATA_TYPE BusDataType, ULONG BusNumber, ULONG SlotNumber, PVOID Buffer, ULONG Offset, ULONG Length)
+{
+    FIXME("(%u %lu %lu %p %lu %lu) stub!\n", BusDataType, BusNumber, SlotNumber, Buffer, Offset, Length);
     return 0;
 }
 

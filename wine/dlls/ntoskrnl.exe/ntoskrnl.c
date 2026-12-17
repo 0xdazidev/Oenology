@@ -81,6 +81,15 @@ static unsigned int thread_notify_routine_count;
 static PLOAD_IMAGE_NOTIFY_ROUTINE load_image_notify_routines[MAX_NOTIFY_ROUTINES];
 static unsigned int load_image_notify_routine_count;
 
+#ifndef OB_OPERATION_HANDLE_CREATE
+#define OB_OPERATION_HANDLE_CREATE    0x00000001
+#define OB_OPERATION_HANDLE_DUPLICATE 0x00000002
+#endif
+
+static void start_notify_thread(void);
+static void invoke_ob_callbacks( POBJECT_TYPE object_type, void *object,
+                                 OB_OPERATION operation, ACCESS_MASK desired_access );
+
 /* Held while notify routines run, so that removing a routine waits for its
  * running calls to finish, as it does on Windows. */
 DECLARE_CRITICAL_SECTION(notify_cs);
@@ -292,9 +301,19 @@ POBJECT_TYPE WINAPI ObGetObjectType( void *object )
     return header->type;
 }
 
-/* Drivers may walk a directory's hash table.  Wine keeps the entries in the
- * server, which also cannot attach kernel objects to directories, so a kernel
- * directory object is a standalone object whose table is empty. */
+static LDR_DATA_TABLE_ENTRY *find_ldr_module( HMODULE module );
+
+/* Drivers may walk a directory's hash table (e.g. \Driver to inspect loaded
+ * driver objects and their DriverSection).  Populate \Driver with currently
+ * loaded drivers plus a resident kernel driver object backed by ntoskrnl.exe
+ * so single-driver winedevice instances still expose a valid peer DriverSection. */
+struct kernel_directory_entry
+{
+    struct kernel_directory_entry *chain_link;
+    void *object;
+    ULONG hash_value;
+};
+
 struct directory_object
 {
     void *hash_buckets[37];
@@ -308,14 +327,184 @@ struct directory_object
 };
 
 static struct _OBJECT_TYPE directory_type;
+static DRIVER_OBJECT *resident_kernel_driver;
+static DRIVER_OBJECT *resident_pci_driver;
+static BYTE *synthetic_pci_image;
+DECLARE_CRITICAL_SECTION(resident_driver_cs);
+
+static NTSTATUS WINAPI unhandled_irp( DEVICE_OBJECT *device, IRP *irp );
+
+static void *get_synthetic_pci_image( ULONG *size_out )
+{
+    EnterCriticalSection( &resident_driver_cs );
+    if (!synthetic_pci_image)
+    {
+        BYTE *img = VirtualAlloc( NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE );
+        if (img)
+        {
+            IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)img;
+            IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(img + 0x80);
+            IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(nt + 1);
+            BYTE *code = img + 0x1000;
+            /* Minimal valid x64 PE image for pci.sys with standard code stubs. */
+            static const BYTE stub_code[] = {
+                0x48, 0x8b, 0xc0, 0x48, 0x09, 0xc0, 0x90, 0x90, 0x90, 0x90,
+                0xe8, 0x05, 0x00, 0x00, 0x00, 0xc3,
+                0x90, 0x90, 0x90, 0x90,
+                0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+                0xe8, 0x04, 0x00, 0x00, 0x00, 0xc3,
+                0x90, 0x90, 0x90,
+                0x41, 0x08, 0xc3, 0x90,
+                0x8b, 0x45, 0x10, 0x0f, 0xb6, 0xc8, 0x41, 0xc3
+            };
+
+            dos->e_magic = IMAGE_DOS_SIGNATURE;
+            dos->e_lfanew = 0x80;
+            nt->Signature = IMAGE_NT_SIGNATURE;
+            nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+            nt->FileHeader.NumberOfSections = 1;
+            nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+            nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+            nt->OptionalHeader.SizeOfImage = 0x4000;
+            memcpy( sec->Name, ".text", 5 );
+            sec->Misc.VirtualSize = 0x1000;
+            sec->VirtualAddress = 0x1000;
+            sec->SizeOfRawData = 0x1000;
+            sec->PointerToRawData = 0x1000;
+            sec->Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+            memcpy( code + 0x20, stub_code, sizeof(stub_code) );
+            synthetic_pci_image = img;
+        }
+    }
+    LeaveCriticalSection( &resident_driver_cs );
+    if (size_out) *size_out = synthetic_pci_image ? 0x4000 : 0;
+    return synthetic_pci_image;
+}
+
+static DRIVER_OBJECT *get_resident_pci_driver( void )
+{
+    EnterCriticalSection( &resident_driver_cs );
+    if (!resident_pci_driver)
+    {
+        ULONG pci_size = 0;
+        void *pci_base = get_synthetic_pci_image( &pci_size );
+        DRIVER_OBJECT *drv = alloc_kernel_object( IoDriverObjectType, NULL, sizeof(*drv), 1 );
+        if (drv)
+        {
+            static const WCHAR pci_name[] = L"\\Driver\\pci";
+            unsigned int i;
+
+            drv->Type = 4;
+            drv->Size = sizeof(*drv);
+            drv->DriverStart = pci_base;
+            drv->DriverSize = pci_size;
+            RtlInitUnicodeString( &drv->DriverName, pci_name );
+            for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
+                drv->MajorFunction[i] = unhandled_irp;
+            resident_pci_driver = drv;
+        }
+    }
+    LeaveCriticalSection( &resident_driver_cs );
+    return resident_pci_driver;
+}
+
+static DRIVER_OBJECT *get_resident_kernel_driver( void )
+{
+    EnterCriticalSection( &resident_driver_cs );
+    if (!resident_kernel_driver)
+    {
+        HMODULE nt_mod = GetModuleHandleW( L"ntoskrnl.exe" );
+        LDR_DATA_TABLE_ENTRY *ldr = nt_mod ? find_ldr_module( nt_mod ) : NULL;
+        DRIVER_OBJECT *drv = alloc_kernel_object( IoDriverObjectType, NULL, sizeof(*drv), 1 );
+        if (drv)
+        {
+            static const WCHAR wm_name[] = L"\\Driver\\WMIxWDM";
+            drv->Type = 4;
+            drv->Size = sizeof(*drv);
+            drv->DriverSection = ldr;
+            if (ldr)
+            {
+                drv->DriverStart = ldr->DllBase;
+                drv->DriverSize = ldr->SizeOfImage;
+            }
+            RtlInitUnicodeString( &drv->DriverName, wm_name );
+            resident_kernel_driver = drv;
+        }
+    }
+    LeaveCriticalSection( &resident_driver_cs );
+    return resident_kernel_driver;
+}
+
+static void directory_insert_object( struct directory_object *dir, const UNICODE_STRING *name, void *obj )
+{
+    struct kernel_directory_entry *entry;
+    ULONG hash = 0;
+    unsigned int i, bucket;
+
+    if (!obj) return;
+    if (name && name->Buffer)
+    {
+        for (i = 0; i < name->Length / sizeof(WCHAR); i++)
+            hash = hash * 31 + towupper( name->Buffer[i] );
+    }
+    bucket = hash % ARRAY_SIZE( dir->hash_buckets );
+    if (!(entry = HeapAlloc( GetProcessHeap(), 0, sizeof(*entry) ))) return;
+    ObReferenceObject( obj );
+    entry->object = obj;
+    entry->hash_value = hash;
+    entry->chain_link = dir->hash_buckets[bucket];
+    dir->hash_buckets[bucket] = entry;
+}
 
 static void *create_directory_object( HANDLE handle )
 {
-    return alloc_kernel_object( &directory_type, NULL, sizeof(struct directory_object), 0 );
+    struct directory_object *dir = alloc_kernel_object( &directory_type, NULL, sizeof(*dir), 0 );
+    char buf[512];
+    OBJECT_NAME_INFORMATION *name_info = (OBJECT_NAME_INFORMATION *)buf;
+    ULONG ret_len;
+
+    if (!dir) return NULL;
+    if (handle && !NtQueryObject( handle, ObjectNameInformation, name_info, sizeof(buf), &ret_len ) &&
+        name_info->Name.Buffer &&
+        name_info->Name.Length == 7 * sizeof(WCHAR) &&
+        !wcsnicmp( name_info->Name.Buffer, L"\\Driver", 7 ))
+    {
+        struct wine_driver *driver;
+        DRIVER_OBJECT *resident = get_resident_kernel_driver();
+        DRIVER_OBJECT *pci_drv = get_resident_pci_driver();
+
+        EnterCriticalSection( &drivers_cs );
+        WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
+        {
+            directory_insert_object( dir, &driver->driver_obj.DriverName, &driver->driver_obj );
+        }
+        LeaveCriticalSection( &drivers_cs );
+
+        if (resident)
+            directory_insert_object( dir, &resident->DriverName, resident );
+        if (pci_drv)
+            directory_insert_object( dir, &pci_drv->DriverName, pci_drv );
+    }
+    return dir;
 }
 
 static void release_directory_object( void *obj )
 {
+    struct directory_object *dir = obj;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE( dir->hash_buckets ); i++)
+    {
+        struct kernel_directory_entry *entry = dir->hash_buckets[i];
+        while (entry)
+        {
+            struct kernel_directory_entry *next = entry->chain_link;
+            if (entry->object) ObDereferenceObject( entry->object );
+            HeapFree( GetProcessHeap(), 0, entry );
+            entry = next;
+        }
+        dir->hash_buckets[i] = NULL;
+    }
     free_kernel_object( obj );
 }
 
@@ -472,6 +661,12 @@ NTSTATUS WINAPI ObOpenObjectByPointer( void *obj, ULONG attr, ACCESS_STATE *acce
             *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    if (!status)
+    {
+        POBJECT_TYPE obj_type = type ? type : ObGetObjectType( obj );
+        if (obj_type == PsProcessType || obj_type == PsThreadType)
+            invoke_ob_callbacks( obj_type, obj, OB_OPERATION_HANDLE_CREATE, access );
+    }
     return status;
 }
 
@@ -1058,6 +1253,54 @@ static void unload_driver( struct wine_rb_entry *entry, void *context )
     CloseServiceHandle( (void *)service_handle );
 }
 
+struct deferred_unload_entry
+{
+    struct list entry;
+    HANDLE caller_thread;
+    UNICODE_STRING service_name;
+};
+
+static struct list deferred_unload_list = LIST_INIT( deferred_unload_list );
+DECLARE_CRITICAL_SECTION(deferred_unload_cs);
+
+static void flush_deferred_unloads( void )
+{
+    for (;;)
+    {
+        struct deferred_unload_entry *item = NULL;
+
+        EnterCriticalSection( &deferred_unload_cs );
+        if (!list_empty( &deferred_unload_list ))
+        {
+            item = LIST_ENTRY( list_head( &deferred_unload_list ), struct deferred_unload_entry, entry );
+            list_remove( &item->entry );
+        }
+        LeaveCriticalSection( &deferred_unload_cs );
+        if (!item) break;
+
+        TRACE( "running deferred unload for %s\n", debugstr_us(&item->service_name) );
+        ZwUnloadDriver( &item->service_name );
+        RtlFreeUnicodeString( &item->service_name );
+        HeapFree( GetProcessHeap(), 0, item );
+    }
+}
+
+static DWORD WINAPI deferred_thread_unload_proc( void *arg )
+{
+    struct deferred_unload_entry *item = arg;
+
+    if (item->caller_thread)
+    {
+        WaitForSingleObject( item->caller_thread, 2000 );
+        CloseHandle( item->caller_thread );
+    }
+    TRACE( "running deferred thread unload for %s\n", debugstr_us(&item->service_name) );
+    ZwUnloadDriver( &item->service_name );
+    RtlFreeUnicodeString( &item->service_name );
+    HeapFree( GetProcessHeap(), 0, item );
+    return 0;
+}
+
 PEPROCESS PsInitialSystemProcess = NULL;
 
 /***********************************************************************
@@ -1083,6 +1326,9 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
     for (;;)
     {
         NtCurrentTeb()->Instrumentation[1] = NULL;
+#ifdef __x86_64__
+        NtCurrentTeb()->ReservedForDebuggerInstrumentation[15] = NULL;
+#endif
         if (!context.in_buff && !(context.in_buff = HeapAlloc( GetProcessHeap(), 0, context.in_size )))
         {
             ERR( "failed to allocate buffer\n" );
@@ -1185,6 +1431,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
             /* restart with larger buffer */
             break;
         case STATUS_PENDING:
+            flush_deferred_unloads();
             for (;;)
             {
                 DWORD ret = WaitForMultipleObjectsEx( 2, handles, FALSE, INFINITE, TRUE );
@@ -2020,6 +2267,20 @@ NTSTATUS FASTCALL IofCallDriver( DEVICE_OBJECT *device, IRP *irp )
     return IoCallDriver( device, irp );
 }
 
+
+/***********************************************************************
+ *           IoGetBaseFileSystemDeviceObject    (NTOSKRNL.EXE.@)
+ */
+PDEVICE_OBJECT WINAPI IoGetBaseFileSystemDeviceObject( PFILE_OBJECT obj )
+{
+    TRACE( "(%p)\n", obj );
+    if (!obj) return NULL;
+    if (obj->Vpb && obj->Vpb->DeviceObject)
+        return obj->Vpb->DeviceObject;
+    if (obj->DeviceObject && obj->DeviceObject->Vpb && obj->DeviceObject->Vpb->DeviceObject)
+        return obj->DeviceObject->Vpb->DeviceObject;
+    return obj->DeviceObject;
+}
 
 /***********************************************************************
  *           IoGetRelatedDeviceObject    (NTOSKRNL.EXE.@)
@@ -2879,6 +3140,9 @@ static void *create_process_object( HANDLE handle )
     get_process_image_file_name( handle, process );
     IsWow64Process( handle, &process->wow64 );
 
+    if (process->info.UniqueProcessId == GetCurrentProcessId())
+        process->info.UniqueProcessId = 4;
+
     return process;
 }
 
@@ -2920,6 +3184,13 @@ NTSTATUS WINAPI PsLookupProcessByProcessId( HANDLE processid, PEPROCESS *process
     HANDLE handle;
 
     TRACE( "(%p %p)\n", processid, process );
+
+    if (processid == (HANDLE)4 && PsInitialSystemProcess)
+    {
+        ObReferenceObject( PsInitialSystemProcess );
+        *process = PsInitialSystemProcess;
+        return STATUS_SUCCESS;
+    }
 
     if (!(handle = OpenProcess( PROCESS_ALL_ACCESS, FALSE, HandleToUlong(processid) )))
         return STATUS_INVALID_PARAMETER;
@@ -3049,10 +3320,12 @@ const char *WINAPI PsGetProcessImageFileName( PEPROCESS process )
 static void *create_thread_object( HANDLE handle )
 {
     THREAD_BASIC_INFORMATION info;
+    struct _ETHREAD *ethread;
     struct _KTHREAD *thread;
     HANDLE process;
 
-    if (!(thread = alloc_kernel_object( PsThreadType, handle, sizeof(*thread), 0 ))) return NULL;
+    if (!(ethread = alloc_kernel_object( PsThreadType, handle, sizeof(*ethread), 0 ))) return NULL;
+    thread = &ethread->kthread;
 
     thread->header.Type = 6;
     thread->header.WaitListHead.Blink = INVALID_HANDLE_VALUE; /* mark as kernel object */
@@ -3066,8 +3339,13 @@ static void *create_thread_object( HANDLE handle )
             kernel_object_from_handle( process, PsProcessType, (void**)&thread->process );
             NtClose( process );
         }
+        if (thread->id.UniqueProcess == ULongToHandle( GetCurrentProcessId() ))
+            thread->id.UniqueProcess = (HANDLE)4;
     }
-
+#ifdef __x86_64__
+    NtQueryInformationThread( handle, ThreadQuerySetWin32StartAddress,
+                              &ethread->start_address, sizeof(ethread->start_address), NULL );
+#endif
 
     return thread;
 }
@@ -3080,6 +3358,10 @@ static struct _OBJECT_TYPE thread_type =
 
 POBJECT_TYPE PsThreadType = &thread_type;
 
+
+#ifdef __x86_64__
+C_ASSERT( offsetof(TEB, ReservedForDebuggerInstrumentation[15]) == 0x188 );
+#endif
 
 /***********************************************************************
  *           KeGetCurrentThread / PsGetCurrentThread   (NTOSKRNL.EXE.@)
@@ -3101,6 +3383,9 @@ PRKTHREAD WINAPI KeGetCurrentThread(void)
 
         NtCurrentTeb()->Instrumentation[1] = thread;
     }
+#ifdef __x86_64__
+    NtCurrentTeb()->ReservedForDebuggerInstrumentation[15] = thread;
+#endif
 
     return thread;
 }
@@ -3189,30 +3474,53 @@ HANDLE WINAPI PsGetThreadProcessId( PETHREAD thread )
 }
 
 /*********************************************************************
- *           PsGetContextThread    (NTOSKRNL.@)
+ *           PspGetContextThreadInternal
  */
-NTSTATUS WINAPI PsGetContextThread(PETHREAD thread, CONTEXT *context, KPROCESSOR_MODE mode)
+NTSTATUS WINAPI PspGetContextThreadInternal( PETHREAD thread, CONTEXT *context,
+                                             KPROCESSOR_MODE prev_mode, KPROCESSOR_MODE mode,
+                                             BYTE wait_flag )
 {
     NTSTATUS status;
     HANDLE h;
 
-    TRACE("%p %p %u\n", thread, context, mode);
+    TRACE( "%p %p %u %u %u\n", thread, context, prev_mode, mode, wait_flag );
 
     if (!thread || !context) return STATUS_INVALID_PARAMETER;
     if (mode == KernelMode)
         return STATUS_UNSUCCESSFUL;
 
-    if ((status = ObOpenObjectByPointer(thread, 0, NULL, THREAD_ALL_ACCESS, NULL, KernelMode, &h)))
+    if ((status = ObOpenObjectByPointer( thread, 0, NULL, THREAD_ALL_ACCESS, NULL, KernelMode, &h )))
     {
-        WARN("Error opening thread object, status %#lx.\n", status);
+        WARN( "Error opening thread object, status %#lx.\n", status );
         return status;
     }
 
-    status = NtGetContextThread(h, context);
-    NtClose(h);
+    status = NtGetContextThread( h, context );
+    NtClose( h );
 
     return status;
 }
+
+/*********************************************************************
+ *           PsGetContextThread    (NTOSKRNL.@)
+ */
+#ifdef __x86_64__
+/* Windows x64 PsGetContextThread calls PspGetContextThreadInternal via a
+ * near relative call (0xE8) within its first 32 bytes; kernel drivers scan
+ * for that call instruction to locate PspGetContextThreadInternal. */
+__ASM_GLOBAL_FUNC( PsGetContextThread,
+                   "subq $0x38, %rsp\n\t"
+                   "movb $1, 0x20(%rsp)\n\t"
+                   "movzbl %r8b, %r9d\n\t"
+                   "call " __ASM_NAME("PspGetContextThreadInternal") "\n\t"
+                   "addq $0x38, %rsp\n\t"
+                   "ret" )
+#else
+NTSTATUS WINAPI PsGetContextThread(PETHREAD thread, CONTEXT *context, KPROCESSOR_MODE mode)
+{
+    return PspGetContextThreadInternal( thread, context, mode, mode, 1 );
+}
+#endif
 
 /***********************************************************************
  *           KeInsertQueue   (NTOSKRNL.EXE.@)
@@ -3940,7 +4248,7 @@ NTSTATUS WINAPI ObReferenceObjectByName( UNICODE_STRING *ObjectName,
     if (AccessState) FIXME("Unhandled AccessState\n");
     if (DesiredAccess) FIXME("Unhandled DesiredAccess\n");
     if (ParseContext) FIXME("Unhandled ParseContext\n");
-    if (ObjectType) FIXME("Unhandled ObjectType\n");
+    if (ObjectType && ObjectType != IoDriverObjectType) FIXME("Unhandled ObjectType\n");
 
     if (AccessMode != KernelMode)
     {
@@ -3953,8 +4261,23 @@ NTSTATUS WINAPI ObReferenceObjectByName( UNICODE_STRING *ObjectName,
     LeaveCriticalSection(&drivers_cs);
     if (!entry)
     {
+        if (ObjectName && ObjectName->Buffer && (!ObjectType || ObjectType == IoDriverObjectType))
+        {
+            DRIVER_OBJECT *resident = NULL;
+            if (ObjectName->Length == 11 * sizeof(WCHAR) &&
+                !wcsnicmp( ObjectName->Buffer, L"\\Driver\\pci", 11 ))
+                resident = get_resident_pci_driver();
+            else if (ObjectName->Length == 15 * sizeof(WCHAR) &&
+                     !wcsnicmp( ObjectName->Buffer, L"\\Driver\\WMIxWDM", 15 ))
+                resident = get_resident_kernel_driver();
+            if (resident)
+            {
+                ObReferenceObject( *Object = resident );
+                return STATUS_SUCCESS;
+            }
+        }
         FIXME("Object (%s) not found, may not be tracked.\n", debugstr_us(ObjectName));
-        return STATUS_NOT_IMPLEMENTED;
+        return STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
     driver = WINE_RB_ENTRY_VALUE(entry, struct wine_driver, entry);
@@ -4027,16 +4350,265 @@ void FASTCALL ObfDereferenceObject( void *obj )
     ObDereferenceObject( obj );
 }
 
+struct ob_callback_op
+{
+    POBJECT_TYPE object_type;
+    OB_OPERATION operations;
+    POB_PRE_OPERATION_CALLBACK pre_op;
+    POB_POST_OPERATION_CALLBACK post_op;
+};
+
+struct ob_callback_registration
+{
+    struct list entry;
+    void *context;
+    unsigned int count;
+    struct ob_callback_op ops[1];
+};
+
+static struct list ob_callbacks = LIST_INIT( ob_callbacks );
+DECLARE_CRITICAL_SECTION( ob_callbacks_cs );
+static DWORD ob_callback_reentry_tls = TLS_OUT_OF_INDEXES;
+
+struct ob_callback_call
+{
+    void *context;
+    POB_PRE_OPERATION_CALLBACK pre_op;
+    POB_POST_OPERATION_CALLBACK post_op;
+    void *call_context;
+};
+
+static unsigned int ob_callbacks_run_pre( POBJECT_TYPE object_type, void *object,
+                                          OB_OPERATION operation, ULONG flags,
+                                          ACCESS_MASK *desired_access,
+                                          struct ob_callback_call *calls, unsigned int max_calls )
+{
+    unsigned int count = 0, i;
+    struct ob_callback_registration *reg;
+
+    if (!object_type || !object) return 0;
+    if (ob_callback_reentry_tls != TLS_OUT_OF_INDEXES && TlsGetValue( ob_callback_reentry_tls ))
+        return 0;
+
+    EnterCriticalSection( &ob_callbacks_cs );
+    LIST_FOR_EACH_ENTRY( reg, &ob_callbacks, struct ob_callback_registration, entry )
+    {
+        for (i = 0; i < reg->count && count < max_calls; i++)
+        {
+            if (reg->ops[i].object_type != object_type) continue;
+            if (!(reg->ops[i].operations & operation)) continue;
+            if (!reg->ops[i].pre_op && !reg->ops[i].post_op) continue;
+            calls[count].context      = reg->context;
+            calls[count].pre_op       = reg->ops[i].pre_op;
+            calls[count].post_op      = reg->ops[i].post_op;
+            calls[count].call_context = NULL;
+            count++;
+        }
+    }
+    LeaveCriticalSection( &ob_callbacks_cs );
+
+    if (!count) return 0;
+
+    if (ob_callback_reentry_tls != TLS_OUT_OF_INDEXES)
+        TlsSetValue( ob_callback_reentry_tls, (void *)1 );
+
+    for (i = 0; i < count; i++)
+    {
+        OB_PRE_OPERATION_PARAMETERS pre_params;
+        OB_PRE_OPERATION_INFORMATION pre_info;
+
+        if (!calls[i].pre_op) continue;
+        memset( &pre_params, 0, sizeof(pre_params) );
+        memset( &pre_info, 0, sizeof(pre_info) );
+        pre_params.CreateHandleInformation.DesiredAccess = *desired_access;
+        pre_params.CreateHandleInformation.OriginalDesiredAccess = *desired_access;
+        pre_info.Operation = operation;
+        pre_info.Flags = flags;
+        pre_info.Object = object;
+        pre_info.ObjectType = object_type;
+        pre_info.Parameters = &pre_params;
+
+        calls[i].pre_op( calls[i].context, &pre_info );
+        calls[i].call_context = pre_info.CallContext;
+        *desired_access = pre_params.CreateHandleInformation.DesiredAccess;
+    }
+
+    if (ob_callback_reentry_tls != TLS_OUT_OF_INDEXES)
+        TlsSetValue( ob_callback_reentry_tls, NULL );
+
+    return count;
+}
+
+static void ob_callbacks_run_post( POBJECT_TYPE object_type, void *object,
+                                   OB_OPERATION operation, ULONG flags,
+                                   NTSTATUS return_status, ACCESS_MASK granted_access,
+                                   const struct ob_callback_call *calls, unsigned int count )
+{
+    unsigned int i;
+
+    if (!count) return;
+    if (ob_callback_reentry_tls != TLS_OUT_OF_INDEXES && TlsGetValue( ob_callback_reentry_tls ))
+        return;
+
+    if (ob_callback_reentry_tls != TLS_OUT_OF_INDEXES)
+        TlsSetValue( ob_callback_reentry_tls, (void *)1 );
+
+    for (i = 0; i < count; i++)
+    {
+        OB_POST_OPERATION_PARAMETERS post_params;
+        OB_POST_OPERATION_INFORMATION post_info;
+
+        if (!calls[i].post_op) continue;
+        memset( &post_params, 0, sizeof(post_params) );
+        memset( &post_info, 0, sizeof(post_info) );
+        post_params.CreateHandleInformation.GrantedAccess = granted_access;
+        post_info.Operation = operation;
+        post_info.Flags = flags;
+        post_info.Object = object;
+        post_info.ObjectType = object_type;
+        post_info.CallContext = calls[i].call_context;
+        post_info.ReturnStatus = return_status;
+        post_info.Parameters = &post_params;
+        calls[i].post_op( calls[i].context, &post_info );
+    }
+
+    if (ob_callback_reentry_tls != TLS_OUT_OF_INDEXES)
+        TlsSetValue( ob_callback_reentry_tls, NULL );
+}
+
+static void invoke_ob_callbacks( POBJECT_TYPE object_type, void *object,
+                                 OB_OPERATION operation, ACCESS_MASK desired_access )
+{
+    struct ob_callback_call calls[32];
+    ACCESS_MASK access = desired_access;
+    unsigned int count;
+
+    count = ob_callbacks_run_pre( object_type, object, operation, 0, &access, calls, ARRAY_SIZE( calls ) );
+    ob_callbacks_run_post( object_type, object, operation, 0, STATUS_SUCCESS, access, calls, count );
+}
+
+NTSTATUS WINAPI ntoskrnl_ZwOpenProcess( HANDLE *handle, ACCESS_MASK access,
+                                        const OBJECT_ATTRIBUTES *attr, const CLIENT_ID *id )
+{
+    struct ob_callback_call calls[32];
+    unsigned int cb_count = 0;
+    PEPROCESS process = NULL;
+    CLIENT_ID real_id;
+    const CLIENT_ID *use_id = id;
+    ACCESS_MASK desired = access;
+    ULONG flags = (attr && (attr->Attributes & OBJ_KERNEL_HANDLE)) ? 1 : 0;
+    NTSTATUS status;
+
+    TRACE( "(%p %#lx %p %p)\n", handle, access, attr, id );
+
+    if (id && id->UniqueProcess)
+    {
+        if (id->UniqueProcess == (HANDLE)4)
+        {
+            real_id = *id;
+            real_id.UniqueProcess = ULongToHandle( GetCurrentProcessId() );
+            use_id = &real_id;
+        }
+        if (!list_empty( &ob_callbacks ) &&
+            (ob_callback_reentry_tls == TLS_OUT_OF_INDEXES || !TlsGetValue( ob_callback_reentry_tls )) &&
+            !PsLookupProcessByProcessId( id->UniqueProcess, &process ))
+        {
+            cb_count = ob_callbacks_run_pre( PsProcessType, process, OB_OPERATION_HANDLE_CREATE,
+                                             flags, &desired, calls, ARRAY_SIZE( calls ) );
+        }
+    }
+
+    status = NtOpenProcess( handle, desired, attr, use_id );
+
+    if (process)
+    {
+        ob_callbacks_run_post( PsProcessType, process, OB_OPERATION_HANDLE_CREATE,
+                               flags, status, status ? 0 : desired, calls, cb_count );
+        ObDereferenceObject( process );
+    }
+    return status;
+}
+
+NTSTATUS WINAPI ntoskrnl_ZwOpenThread( HANDLE *handle, ACCESS_MASK access,
+                                       const OBJECT_ATTRIBUTES *attr, const CLIENT_ID *id )
+{
+    struct ob_callback_call calls[32];
+    unsigned int cb_count = 0;
+    PETHREAD thread = NULL;
+    CLIENT_ID real_id;
+    const CLIENT_ID *use_id = id;
+    ACCESS_MASK desired = access;
+    ULONG flags = (attr && (attr->Attributes & OBJ_KERNEL_HANDLE)) ? 1 : 0;
+    NTSTATUS status;
+
+    TRACE( "(%p %#lx %p %p)\n", handle, access, attr, id );
+
+    if (id && id->UniqueThread)
+    {
+        if (id->UniqueProcess == (HANDLE)4)
+        {
+            real_id = *id;
+            real_id.UniqueProcess = ULongToHandle( GetCurrentProcessId() );
+            use_id = &real_id;
+        }
+        if (!list_empty( &ob_callbacks ) &&
+            (ob_callback_reentry_tls == TLS_OUT_OF_INDEXES || !TlsGetValue( ob_callback_reentry_tls )) &&
+            !PsLookupThreadByThreadId( id->UniqueThread, &thread ))
+        {
+            cb_count = ob_callbacks_run_pre( PsThreadType, thread, OB_OPERATION_HANDLE_CREATE,
+                                             flags, &desired, calls, ARRAY_SIZE( calls ) );
+        }
+    }
+
+    status = NtOpenThread( handle, desired, attr, use_id );
+
+    if (thread)
+    {
+        ob_callbacks_run_post( PsThreadType, thread, OB_OPERATION_HANDLE_CREATE,
+                               flags, status, status ? 0 : desired, calls, cb_count );
+        ObDereferenceObject( thread );
+    }
+    return status;
+}
+
 /***********************************************************************
  *           ObRegisterCallbacks (NTOSKRNL.EXE.@)
  */
 NTSTATUS WINAPI ObRegisterCallbacks(POB_CALLBACK_REGISTRATION callback, void **handle)
 {
-    FIXME( "callback %p, handle %p.\n", callback, handle );
+    struct ob_callback_registration *reg;
+    unsigned int i, count;
 
-    if(handle)
-        *handle = UlongToHandle(0xdeadbeaf);
+    TRACE( "callback %p, handle %p.\n", callback, handle );
 
+    if (!callback || !handle) return STATUS_INVALID_PARAMETER;
+    count = callback->OperationRegistrationCount;
+    if (count && !callback->OperationRegistration) return STATUS_INVALID_PARAMETER;
+
+    reg = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY,
+                     offsetof( struct ob_callback_registration, ops[count ? count : 1] ) );
+    if (!reg) return STATUS_INSUFFICIENT_RESOURCES;
+
+    reg->context = callback->RegistrationContext;
+    reg->count = count;
+    for (i = 0; i < count; i++)
+    {
+        OB_OPERATION_REGISTRATION *op = &callback->OperationRegistration[i];
+        reg->ops[i].object_type = op->ObjectType ? *op->ObjectType : NULL;
+        reg->ops[i].operations  = op->Operations;
+        reg->ops[i].pre_op      = op->PreOperation;
+        reg->ops[i].post_op     = op->PostOperation;
+        TRACE( "  op[%u]: type=%p ops=%#lx pre=%p post=%p ctx=%p\n",
+               i, reg->ops[i].object_type, reg->ops[i].operations,
+               reg->ops[i].pre_op, reg->ops[i].post_op, reg->context );
+    }
+
+    EnterCriticalSection( &ob_callbacks_cs );
+    list_add_tail( &ob_callbacks, &reg->entry );
+    LeaveCriticalSection( &ob_callbacks_cs );
+
+    start_notify_thread();
+    *handle = reg;
     return STATUS_SUCCESS;
 }
 
@@ -4045,7 +4617,22 @@ NTSTATUS WINAPI ObRegisterCallbacks(POB_CALLBACK_REGISTRATION callback, void **h
  */
 void WINAPI ObUnRegisterCallbacks(void *handle)
 {
-    FIXME( "stub: %p\n", handle );
+    struct ob_callback_registration *reg, *next;
+
+    TRACE( "%p\n", handle );
+    if (!handle) return;
+
+    EnterCriticalSection( &ob_callbacks_cs );
+    LIST_FOR_EACH_ENTRY_SAFE( reg, next, &ob_callbacks, struct ob_callback_registration, entry )
+    {
+        if (reg == handle)
+        {
+            list_remove( &reg->entry );
+            HeapFree( GetProcessHeap(), 0, reg );
+            break;
+        }
+    }
+    LeaveCriticalSection( &ob_callbacks_cs );
 }
 
 /***********************************************************************
@@ -4077,10 +4664,16 @@ NTSTATUS WINAPI PsCreateSystemThread(PHANDLE ThreadHandle, ULONG DesiredAccess,
 			             HANDLE ProcessHandle, PCLIENT_ID ClientId,
                                      PKSTART_ROUTINE StartRoutine, PVOID StartContext)
 {
-    if (!ProcessHandle) ProcessHandle = GetCurrentProcess();
-    return RtlCreateUserThread(ProcessHandle, 0, FALSE, 0, 0,
-                               0, StartRoutine, StartContext,
-                               ThreadHandle, ClientId);
+    NTSTATUS status;
+    BOOL is_system = !ProcessHandle;
+
+    if (is_system) ProcessHandle = GetCurrentProcess();
+    status = RtlCreateUserThread(ProcessHandle, 0, FALSE, 0, 0,
+                                 0, StartRoutine, StartContext,
+                                 ThreadHandle, ClientId);
+    if (!status && is_system && ClientId)
+        ClientId->UniqueProcess = (HANDLE)4;
+    return status;
 }
 
 /***********************************************************************
@@ -4386,6 +4979,9 @@ static void deliver_process_create( struct notify_process *p, const UNICODE_STRI
     }
     LeaveCriticalSection( &notify_cs );
 
+    if (p->process)
+        invoke_ob_callbacks( PsProcessType, p->process, OB_OPERATION_HANDLE_CREATE, PROCESS_ALL_ACCESS );
+
     if (file) ObDereferenceObject( file );
     if (file_handle) NtClose( file_handle );
     HeapFree( GetProcessHeap(), 0, image.Buffer );
@@ -4644,6 +5240,7 @@ static DWORD CALLBACK notify_thread_proc( void *arg )
     ULONG size = 0x40000, len;
     void *buffer = NULL;
     BOOL baseline = TRUE;
+    ULONGLONG last_ob_tick = 0;
 
     delay.QuadPart = -(LONGLONG)NOTIFY_POLL_MS * 10000;
     for (;;)
@@ -4651,6 +5248,7 @@ static DWORD CALLBACK notify_thread_proc( void *arg )
         SYSTEM_PROCESS_INFORMATION *spi;
         struct notify_process *p, *next;
         NTSTATUS status;
+        ULONGLONG now;
 
         if (!buffer && !(buffer = HeapAlloc( GetProcessHeap(), 0, size ))) goto next;
         status = NtQuerySystemInformation( SystemProcessInformation, buffer, size, &len );
@@ -4678,6 +5276,15 @@ static DWORD CALLBACK notify_thread_proc( void *arg )
         }
         baseline = FALSE;
     next:
+        now = GetTickCount64();
+        if (PsInitialSystemProcess && now - last_ob_tick >= 500)
+        {
+            last_ob_tick = now;
+            invoke_ob_callbacks( PsProcessType, PsInitialSystemProcess,
+                                 OB_OPERATION_HANDLE_CREATE, PROCESS_QUERY_LIMITED_INFORMATION );
+            invoke_ob_callbacks( PsThreadType, KeGetCurrentThread(),
+                                 OB_OPERATION_HANDLE_CREATE, THREAD_QUERY_LIMITED_INFORMATION );
+        }
         NtDelayExecution( FALSE, &delay );
     }
     return 0;
@@ -5215,12 +5822,40 @@ BOOLEAN WINAPI InbvResetDisplay(void)
     return FALSE;
 }
 
+static void probe_user_memory( const void *address, SIZE_T length, ULONG alignment, BOOL write )
+{
+    ULONG_PTR cur, end;
+    MEMORY_BASIC_INFORMATION mbi;
+
+    if (!length) return;
+    if (alignment > 1 && ((ULONG_PTR)address & (alignment - 1)))
+        RtlRaiseStatus( STATUS_DATATYPE_MISALIGNMENT );
+
+    cur = (ULONG_PTR)address;
+    end = cur + length;
+    if (end < cur) RtlRaiseStatus( STATUS_ACCESS_VIOLATION );
+
+    while (cur < end)
+    {
+        if (!VirtualQuery( (const void *)cur, &mbi, sizeof(mbi) ) ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            RtlRaiseStatus( STATUS_ACCESS_VIOLATION );
+        if (write && !(mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY |
+                                      PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            RtlRaiseStatus( STATUS_ACCESS_VIOLATION );
+        if ((ULONG_PTR)mbi.BaseAddress + mbi.RegionSize <= cur) break;
+        cur = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+    }
+}
+
 /***********************************************************************
  *           ProbeForRead   (NTOSKRNL.EXE.@)
  */
 void WINAPI ProbeForRead(void *address, SIZE_T length, ULONG alignment)
 {
-    FIXME("(%p %Iu %lu) stub\n", address, length, alignment);
+    TRACE("(%p %Iu %lu)\n", address, length, alignment);
+    probe_user_memory( address, length, alignment, FALSE );
 }
 
 /***********************************************************************
@@ -5228,7 +5863,8 @@ void WINAPI ProbeForRead(void *address, SIZE_T length, ULONG alignment)
  */
 void WINAPI ProbeForWrite(void *address, SIZE_T length, ULONG alignment)
 {
-    FIXME("(%p %Iu %lu) stub\n", address, length, alignment);
+    TRACE("(%p %Iu %lu)\n", address, length, alignment);
+    probe_user_memory( address, length, alignment, TRUE );
 }
 
 /***********************************************************************
@@ -5580,6 +6216,128 @@ static HMODULE load_driver( const WCHAR *driver_name, const UNICODE_STRING *keyn
     return module;
 }
 
+#ifdef __x86_64__
+DWORD driver_ret_tls_index = TLS_OUT_OF_INDEXES;
+
+extern NTSTATUS WINAPI call_driver_entry_x64_asm( PDRIVER_INITIALIZE entry, DRIVER_OBJECT *driver_object,
+                                                  UNICODE_STRING *keyname, ULONG_PTR *ret_rip_slot );
+__ASM_GLOBAL_FUNC( call_driver_entry_x64_asm,
+                   "subq $0x28, %rsp\n\t"
+                   "leaq 1f(%rip), %rax\n\t"
+                   "movq %rax, (%r9)\n\t"
+                   "movq %rcx, %r10\n\t"
+                   "movq %rdx, %rcx\n\t"
+                   "movq %r8, %rdx\n\t"
+                   "movabsq $0xfffff80000001000, %rax\n\t"
+                   "pushq %rax\n\t"
+                   "jmpq *%r10\n\t"
+                   "1:\n\t"
+                   "addq $0x28, %rsp\n\t"
+                   "ret" )
+
+static NTSTATUS invoke_driver_entry( PDRIVER_INITIALIZE entry, DRIVER_OBJECT *driver_object,
+                                     UNICODE_STRING *keyname )
+{
+    struct driver_ret_frame frame;
+    NTSTATUS status;
+
+    if (driver_ret_tls_index == TLS_OUT_OF_INDEXES)
+        return entry( driver_object, keyname );
+
+    frame.ret_rip = 0;
+    frame.prev = TlsGetValue( driver_ret_tls_index );
+    TlsSetValue( driver_ret_tls_index, &frame );
+    status = call_driver_entry_x64_asm( entry, driver_object, keyname, &frame.ret_rip );
+    TlsSetValue( driver_ret_tls_index, frame.prev );
+    return status;
+}
+#else
+static NTSTATUS invoke_driver_entry( PDRIVER_INITIALIZE entry, DRIVER_OBJECT *driver_object,
+                                     UNICODE_STRING *keyname )
+{
+    return entry( driver_object, keyname );
+}
+#endif
+
+static BOOL is_builtin_boot_driver( const WCHAR *driver_name )
+{
+    static const WCHAR *const builtins[] = {
+        L"mountmgr", L"winebus", L"winehid", L"wineusb", L"winebth",
+        L"nsiproxy", L"winexinput", L"ksecdd", L"ndis", L"fltmgr", L"sharedgpu"
+    };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE( builtins ); i++)
+        if (!wcsicmp( driver_name, builtins[i] )) return TRUE;
+    return FALSE;
+}
+
+static BOOL is_process_running_by_name( const WCHAR *image_name )
+{
+    ULONG size = 65536, needed = 0;
+    BYTE *buf = NULL;
+    NTSTATUS status;
+    BOOL found = FALSE;
+
+    for (;;)
+    {
+        buf = HeapAlloc( GetProcessHeap(), 0, size );
+        if (!buf) return FALSE;
+        status = NtQuerySystemInformation( SystemProcessInformation, buf, size, &needed );
+        if (status != STATUS_INFO_LENGTH_MISMATCH) break;
+        HeapFree( GetProcessHeap(), 0, buf );
+        buf = NULL;
+        size = needed ? needed + 4096 : size * 2;
+    }
+
+    if (!status && buf)
+    {
+        const SYSTEM_PROCESS_INFORMATION *spi = (const SYSTEM_PROCESS_INFORMATION *)buf;
+        for (;;)
+        {
+            if (spi->ProcessName.Buffer && spi->ProcessName.Length &&
+                !wcsnicmp( spi->ProcessName.Buffer, image_name, spi->ProcessName.Length / sizeof(WCHAR) ) &&
+                image_name[spi->ProcessName.Length / sizeof(WCHAR)] == 0)
+            {
+                found = TRUE;
+                break;
+            }
+            if (!spi->NextEntryOffset) break;
+            spi = (const SYSTEM_PROCESS_INFORMATION *)((const BYTE *)spi + spi->NextEntryOffset);
+        }
+    }
+    HeapFree( GetProcessHeap(), 0, buf );
+    return found;
+}
+
+/* Ensure Wine's built-in SamSs (lsass.exe) service is running when loading
+ * demand-start third-party kernel drivers.  Drivers such as ACE-CORE scan
+ * PIDs with PsLookupProcessByProcessId looking for lsass.exe. */
+static void ensure_lsass_running( const WCHAR *driver_name )
+{
+    SC_HANDLE scm, svc;
+    SERVICE_STATUS st;
+    int i;
+
+    if (is_builtin_boot_driver( driver_name )) return;
+    if (is_process_running_by_name( L"lsass.exe" )) return;
+
+    if (!(scm = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return;
+    if ((svc = OpenServiceW( scm, L"SamSs", SERVICE_START | SERVICE_QUERY_STATUS )))
+    {
+        if (StartServiceW( svc, 0, NULL ) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING)
+        {
+            for (i = 0; i < 20; i++)
+            {
+                if (QueryServiceStatus( svc, &st ) && st.dwCurrentState == SERVICE_RUNNING) break;
+                Sleep( 100 );
+            }
+        }
+        CloseServiceHandle( svc );
+    }
+    CloseServiceHandle( scm );
+}
+
 /* call the driver init entry point */
 static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING *keyname )
 {
@@ -5593,6 +6351,8 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
     driver_name = wcsrchr( keyname->Buffer, '\\' );
     driver_name++;
 
+    ensure_lsass_running( driver_name );
+
     module = load_driver( driver_name, keyname );
     if (!module)
         return STATUS_DLL_INIT_FAILED;
@@ -5605,10 +6365,12 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
     if (!nt->OptionalHeader.AddressOfEntryPoint) return STATUS_SUCCESS;
     driver_object->DriverInit = (PDRIVER_INITIALIZE)((char *)module + nt->OptionalHeader.AddressOfEntryPoint);
 
+    KeGetCurrentThread();
+
     TRACE_(relay)( "\1Call driver init %p (obj=%p,str=%s)\n",
                    driver_object->DriverInit, driver_object, wine_dbgstr_w(keyname->Buffer) );
 
-    status = driver_object->DriverInit( driver_object, keyname );
+    status = invoke_driver_entry( driver_object->DriverInit, driver_object, keyname );
 
     TRACE_(relay)( "\1Ret  driver init %p (obj=%p,str=%s) retval=%08lx\n",
                    driver_object->DriverInit, driver_object, wine_dbgstr_w(keyname->Buffer), status );
@@ -5721,6 +6483,48 @@ NTSTATUS WINAPI ZwUnloadDriver( const UNICODE_STRING *service_name )
     {
         ERR( "cannot unload driver %s which still has running PnP devices\n", debugstr_us(service_name) );
         return STATUS_UNSUCCESSFUL;
+    }
+
+    /* Defer self-unloads until the caller returns out of the driver image,
+     * otherwise FreeLibrary() unmaps the code we are about to return to. */
+    if (driver->driver_obj.DriverSection)
+    {
+        LDR_DATA_TABLE_ENTRY *ldr = driver->driver_obj.DriverSection;
+        ULONG_PTR ret_addr = (ULONG_PTR)__builtin_return_address( 0 );
+        ULONG_PTR base = (ULONG_PTR)ldr->DllBase;
+
+        if (base && ret_addr >= base && ret_addr < base + ldr->SizeOfImage)
+        {
+            struct deferred_unload_entry *item = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*item) );
+            if (!item) return STATUS_NO_MEMORY;
+            if (RtlDuplicateUnicodeString( 1, service_name, &item->service_name ))
+            {
+                HeapFree( GetProcessHeap(), 0, item );
+                return STATUS_NO_MEMORY;
+            }
+            TRACE( "deferring self-unload of %s (tid=%04lx, request_thread=%04lx)\n",
+                   debugstr_us(service_name), GetCurrentThreadId(), request_thread );
+            if (GetCurrentThreadId() == request_thread)
+            {
+                EnterCriticalSection( &deferred_unload_cs );
+                list_add_tail( &deferred_unload_list, &item->entry );
+                LeaveCriticalSection( &deferred_unload_cs );
+            }
+            else
+            {
+                DuplicateHandle( GetCurrentProcess(), GetCurrentThread(),
+                                 GetCurrentProcess(), &item->caller_thread,
+                                 SYNCHRONIZE, FALSE, 0 );
+                if (!QueueUserWorkItem( deferred_thread_unload_proc, item, WT_EXECUTEDEFAULT ))
+                {
+                    if (item->caller_thread) CloseHandle( item->caller_thread );
+                    RtlFreeUnicodeString( &item->service_name );
+                    HeapFree( GetProcessHeap(), 0, item );
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+            }
+            return STATUS_SUCCESS;
+        }
     }
 
     unload_driver( entry, NULL );
@@ -6898,6 +7702,346 @@ NTSTATUS WINAPI EtwUnregister(REGHANDLE handle)
     return STATUS_SUCCESS;
 }
 
+NTSTATUS WINAPI EtwRegister( const GUID *provider, void *callback, void *context, REGHANDLE *handle )
+{
+    FIXME("provider %s, callback %p, context %p, handle %p: stub.\n",
+          debugstr_guid(provider), callback, context, handle);
+    if (handle) *handle = 0xdeadbeef;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WINAPI EtwWriteTransfer( REGHANDLE handle, const EVENT_DESCRIPTOR *desc,
+                                  const GUID *activity, const GUID *related,
+                                  ULONG count, EVENT_DATA_DESCRIPTOR *data )
+{
+    TRACE("handle %I64x, desc %p, count %lu: stub.\n", handle, desc, count);
+    return STATUS_SUCCESS;
+}
+
+void WINAPI ObDereferenceObjectDeferDelete( void *obj )
+{
+    ObDereferenceObject( obj );
+}
+
+NTSTATUS WINAPI KeGetProcessorNumberFromIndex( ULONG index, PROCESSOR_NUMBER *number )
+{
+    SYSTEM_BASIC_INFORMATION sbi;
+    ULONG cpus = 1;
+
+    TRACE("index %lu, number %p\n", index, number);
+    if (!number) return STATUS_INVALID_PARAMETER;
+    if (!NtQuerySystemInformation( SystemBasicInformation, &sbi, sizeof(sbi), NULL ) && sbi.NumberOfProcessors)
+        cpus = sbi.NumberOfProcessors;
+    if (index >= cpus) return STATUS_INVALID_PARAMETER;
+    number->Group = 0;
+    number->Number = (BYTE)index;
+    number->Reserved = 0;
+    return STATUS_SUCCESS;
+}
+
+ULONG WINAPI KeGetProcessorIndexFromNumber( PROCESSOR_NUMBER *number )
+{
+    SYSTEM_BASIC_INFORMATION sbi;
+    ULONG cpus = 1;
+
+    TRACE("number %p\n", number);
+    if (!number || number->Group != 0) return ~0u;
+    if (!NtQuerySystemInformation( SystemBasicInformation, &sbi, sizeof(sbi), NULL ) && sbi.NumberOfProcessors)
+        cpus = sbi.NumberOfProcessors;
+    if (number->Number >= cpus) return ~0u;
+    return number->Number;
+}
+
+void WINAPI KeSetSystemGroupAffinityThread( GROUP_AFFINITY *affinity, GROUP_AFFINITY *previous )
+{
+    DWORD_PTR old_mask;
+
+    TRACE("affinity %p, previous %p\n", affinity, previous);
+    if (!affinity) return;
+    old_mask = SetThreadAffinityMask( GetCurrentThread(), affinity->Mask ? (DWORD_PTR)affinity->Mask : 1 );
+    if (previous)
+    {
+        memset( previous, 0, sizeof(*previous) );
+        previous->Mask = old_mask ? old_mask : 1;
+        previous->Group = 0;
+    }
+}
+
+void WINAPI KeRevertToUserGroupAffinityThread( GROUP_AFFINITY *previous )
+{
+    TRACE("previous %p\n", previous);
+    if (previous && previous->Mask)
+        SetThreadAffinityMask( GetCurrentThread(), (DWORD_PTR)previous->Mask );
+}
+
+void *WINAPI PsGetCurrentThreadTeb( void )
+{
+    if (PsIsSystemThread( (PETHREAD)KeGetCurrentThread() )) return NULL;
+    return NtCurrentTeb();
+}
+
+void *WINAPI PsGetProcessWin32Process( PEPROCESS process )
+{
+    TRACE("process %p -> NULL\n", process);
+    return NULL;
+}
+
+void *WINAPI IoGetInitialStack( void )
+{
+    return NtCurrentTeb()->Tib.StackBase;
+}
+
+void *WINAPI PsGetCurrentThreadStackBase( void )
+{
+    return NtCurrentTeb()->Tib.StackBase;
+}
+
+void *WINAPI PsGetCurrentThreadStackLimit( void )
+{
+    return NtCurrentTeb()->Tib.StackLimit;
+}
+
+IRP *WINAPI IoGetTopLevelIrp( void )
+{
+    return NULL;
+}
+
+NTSTATUS WINAPI IoValidateDeviceIoControlAccess( IRP *irp, ULONG access )
+{
+    TRACE("irp %p, access %#lx\n", irp, access);
+    return STATUS_SUCCESS;
+}
+
+BOOLEAN WINAPI ExEnumHandleTable( void *table, void *callback, void *param, HANDLE *handle )
+{
+    FIXME("table %p, callback %p, param %p, handle %p: stub.\n", table, callback, param, handle);
+    return FALSE;
+}
+
+typedef struct _WINE_WORK_QUEUE_ITEM
+{
+    LIST_ENTRY List;
+    void (WINAPI *WorkerRoutine)(void *);
+    void *Parameter;
+} WINE_WORK_QUEUE_ITEM;
+
+static void CALLBACK run_ex_work_item( PTP_CALLBACK_INSTANCE instance, void *ctx )
+{
+    WINE_WORK_QUEUE_ITEM *item = ctx;
+    if (item && item->WorkerRoutine)
+        item->WorkerRoutine( item->Parameter );
+}
+
+void WINAPI ExQueueWorkItem( WINE_WORK_QUEUE_ITEM *item, WORK_QUEUE_TYPE queue_type )
+{
+    TRACE("item %p, queue_type %u\n", item, queue_type);
+    if (!item || !item->WorkerRoutine) return;
+    TrySubmitThreadpoolCallback( run_ex_work_item, item, NULL );
+}
+
+typedef ULONG_PTR (WINAPI *WINE_KIPI_BROADCAST_WORKER)(ULONG_PTR context);
+
+ULONG_PTR WINAPI KeIpiGenericCall( WINE_KIPI_BROADCAST_WORKER worker, ULONG_PTR context )
+{
+    TRACE("worker %p, context %Ix\n", worker, context);
+    return worker ? worker( context ) : 0;
+}
+
+NTSTATUS WINAPI KeSaveExtendedProcessorState( ULONG64 mask, void *save )
+{
+    TRACE("mask %I64x, save %p\n", mask, save);
+    if (save) memset( save, 0, 0x40 );
+    return STATUS_SUCCESS;
+}
+
+void WINAPI KeRestoreExtendedProcessorState( void *save )
+{
+    TRACE("save %p\n", save);
+}
+
+NTSTATUS WINAPI FsRtlGetFileNameInformation( void *data, ULONG options, void **info )
+{
+    FIXME("data %p, options %#lx, info %p: stub.\n", data, options, info);
+    if (info) *info = NULL;
+    return STATUS_NOT_SUPPORTED;
+}
+
+void WINAPI FsRtlReleaseFileNameInformation( void *info )
+{
+    TRACE("info %p\n", info);
+}
+
+static BYTE dummy_kprcb[0x2000];
+
+void *WINAPI KeQueryPrcbAddress( ULONG number )
+{
+    TRACE("number %lu -> %p\n", number, dummy_kprcb);
+    return dummy_kprcb;
+}
+
+static BOOL is_kernel_module_entry( const LDR_DATA_TABLE_ENTRY *entry, char *full_path, USHORT *name_offset )
+{
+    const WCHAR *base;
+    size_t len;
+    int n;
+
+    if (!entry->BaseDllName.Buffer || !entry->BaseDllName.Length) return FALSE;
+    base = entry->BaseDllName.Buffer;
+    len = entry->BaseDllName.Length / sizeof(WCHAR);
+
+    if (!wcsicmp( base, L"ntoskrnl.exe" ) || !wcsicmp( base, L"hal.dll" ))
+    {
+        strcpy( full_path, "\\SystemRoot\\system32\\" );
+        *name_offset = 21;
+    }
+    else if (len > 4 && !wcsicmp( base + len - 4, L".sys" ))
+    {
+        strcpy( full_path, "\\SystemRoot\\system32\\drivers\\" );
+        *name_offset = 29;
+    }
+    else return FALSE;
+
+    n = WideCharToMultiByte( CP_ACP, 0, base, len, full_path + *name_offset,
+                             255 - *name_offset, NULL, NULL );
+    if (n <= 0) return FALSE;
+    full_path[*name_offset + n] = 0;
+    return TRUE;
+}
+
+static ULONG collect_kernel_modules( RTL_PROCESS_MODULE_INFORMATION *out, ULONG max_count )
+{
+    PLIST_ENTRY head = &NtCurrentTeb()->Peb->LdrData->InLoadOrderModuleList;
+    PLIST_ENTRY cur;
+    ULONG count = 0;
+    HMODULE nt_mod = GetModuleHandleW( L"ntoskrnl.exe" );
+    LDR_DATA_TABLE_ENTRY *nt_ldr = nt_mod ? find_ldr_module( nt_mod ) : NULL;
+
+    /* Always emit ntoskrnl.exe first, matching Windows SystemModuleInformation. */
+    if (nt_ldr)
+    {
+        if (count < max_count)
+        {
+            RTL_PROCESS_MODULE_INFORMATION *m = &out[count];
+            memset( m, 0, sizeof(*m) );
+            m->ImageBaseAddress = nt_ldr->DllBase;
+            m->ImageSize = nt_ldr->SizeOfImage;
+            m->LoadOrderIndex = 0;
+            m->LoadCount = 1;
+            strcpy( (char *)m->Name, "\\SystemRoot\\system32\\ntoskrnl.exe" );
+            m->NameOffset = 21;
+        }
+        count++;
+    }
+
+    for (cur = head->Flink; cur && cur != head; cur = cur->Flink)
+    {
+        LDR_DATA_TABLE_ENTRY *entry = CONTAINING_RECORD( cur, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
+        char path[256];
+        USHORT off = 0;
+
+        if (entry == nt_ldr) continue;
+        if (!is_kernel_module_entry( entry, path, &off )) continue;
+
+        if (count < max_count)
+        {
+            RTL_PROCESS_MODULE_INFORMATION *m = &out[count];
+            memset( m, 0, sizeof(*m) );
+            m->ImageBaseAddress = entry->DllBase;
+            m->ImageSize = entry->SizeOfImage;
+            m->LoadOrderIndex = (USHORT)count;
+            m->LoadCount = 1;
+            strcpy( (char *)m->Name, path );
+            m->NameOffset = off;
+        }
+        count++;
+    }
+    {
+        ULONG pci_size = 0;
+        void *pci_base = get_synthetic_pci_image( &pci_size );
+        if (pci_base)
+        {
+            if (count < max_count)
+            {
+                RTL_PROCESS_MODULE_INFORMATION *m = &out[count];
+                memset( m, 0, sizeof(*m) );
+                m->ImageBaseAddress = pci_base;
+                m->ImageSize = pci_size;
+                m->LoadOrderIndex = (USHORT)count;
+                m->LoadCount = 1;
+                strcpy( (char *)m->Name, "\\SystemRoot\\system32\\drivers\\pci.sys" );
+                m->NameOffset = 29;
+            }
+            count++;
+        }
+    }
+    return count;
+}
+
+void WINAPI CcCoherencyFlushAndPurgeCache( void *section_ptrs, LARGE_INTEGER *file_offset,
+                                           ULONG length, IO_STATUS_BLOCK *io_status, ULONG flags )
+{
+    FIXME( "(%p, %p, %lu, %p, %#lx): stub\n", section_ptrs, file_offset, length, io_status, flags );
+    if (io_status)
+    {
+        io_status->Status = STATUS_SUCCESS;
+        io_status->Information = 0;
+    }
+}
+
+NTSTATUS WINAPI ntoskrnl_ZwQueryValueKey( HANDLE key, const UNICODE_STRING *name,
+                                          KEY_VALUE_INFORMATION_CLASS class, void *info,
+                                          ULONG length, ULONG *result_length )
+{
+    NTSTATUS status = NtQueryValueKey( key, name, class, info, length, result_length );
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND && name && name->Buffer &&
+        name->Length >= sizeof(WCHAR) && !name->Buffer[name->Length / sizeof(WCHAR) - 1])
+    {
+        UNICODE_STRING trimmed = *name;
+        while (trimmed.Length >= sizeof(WCHAR) &&
+               !trimmed.Buffer[trimmed.Length / sizeof(WCHAR) - 1])
+            trimmed.Length -= sizeof(WCHAR);
+        status = NtQueryValueKey( key, &trimmed, class, info, length, result_length );
+    }
+    return status;
+}
+
+NTSTATUS WINAPI ntoskrnl_ZwQuerySystemInformation( SYSTEM_INFORMATION_CLASS class, void *info,
+                                                   ULONG size, ULONG *ret_size )
+{
+    if (class == SystemModuleInformation)
+    {
+        RTL_PROCESS_MODULE_INFORMATION tmp[128];
+        ULONG count = collect_kernel_modules( tmp, ARRAY_SIZE( tmp ) );
+        ULONG needed = offsetof( RTL_PROCESS_MODULES, Modules[count] );
+
+        if (ret_size) *ret_size = needed;
+        if (size < needed) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!info) return STATUS_ACCESS_VIOLATION;
+        ((RTL_PROCESS_MODULES *)info)->ModulesCount = count;
+        memcpy( ((RTL_PROCESS_MODULES *)info)->Modules, tmp, count * sizeof(tmp[0]) );
+        return STATUS_SUCCESS;
+    }
+    if (class == SystemModuleInformationEx)
+    {
+        RTL_PROCESS_MODULE_INFORMATION tmp[128];
+        ULONG i, count = collect_kernel_modules( tmp, ARRAY_SIZE( tmp ) );
+        ULONG needed = sizeof(RTL_PROCESS_MODULE_INFORMATION_EX) * count + sizeof(USHORT);
+
+        if (ret_size) *ret_size = needed;
+        if (size < needed) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!info) return STATUS_ACCESS_VIOLATION;
+        memset( info, 0, needed );
+        for (i = 0; i < count; i++)
+        {
+            RTL_PROCESS_MODULE_INFORMATION_EX *ex = &((RTL_PROCESS_MODULE_INFORMATION_EX *)info)[i];
+            ex->NextOffset = sizeof(*ex);
+            ex->BaseInfo = tmp[i];
+        }
+        return STATUS_SUCCESS;
+    }
+    return NtQuerySystemInformation( class, info, size, ret_size );
+}
+
 /*****************************************************
  *           DllMain
  */
@@ -6909,15 +8053,23 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
     switch(reason)
     {
     case DLL_PROCESS_ATTACH:
-        DisableThreadLibraryCalls( inst );
 #if defined(__i386__) || defined(__x86_64__)
         handler = RtlAddVectoredExceptionHandler( TRUE, vectored_handler );
 #endif
+#ifdef __x86_64__
+        driver_ret_tls_index = TlsAlloc();
+#endif
+        ob_callback_reentry_tls = TlsAlloc();
         KeQueryTickCount( &count );  /* initialize the global KeTickCount */
         NtBuildNumber = NtCurrentTeb()->Peb->OSBuildNumber;
         ntoskrnl_heap = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 );
         dpc_call_tls_index = TlsAlloc();
         LdrRegisterDllNotification( 0, ldr_notify_callback, NULL, &ldr_notify_cookie );
+        break;
+    case DLL_THREAD_ATTACH:
+#ifdef __x86_64__
+        if (PsInitialSystemProcess && ntoskrnl_heap) KeGetCurrentThread();
+#endif
         break;
     case DLL_PROCESS_DETACH:
         LdrUnregisterDllNotification( ldr_notify_cookie );
@@ -6927,6 +8079,12 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
         if (dpc_call_tp)
             CloseThreadpool(dpc_call_tp);
 
+#ifdef __x86_64__
+        if (driver_ret_tls_index != TLS_OUT_OF_INDEXES)
+            TlsFree( driver_ret_tls_index );
+#endif
+        if (ob_callback_reentry_tls != TLS_OUT_OF_INDEXES)
+            TlsFree( ob_callback_reentry_tls );
         HeapDestroy( ntoskrnl_heap );
         RtlRemoveVectoredExceptionHandler( handler );
         break;

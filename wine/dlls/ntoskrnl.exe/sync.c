@@ -452,6 +452,21 @@ void FASTCALL KeAcquireGuardedMutex(PKGUARDED_MUTEX mutex)
 }
 
 /***********************************************************************
+ *           KeTryToAcquireGuardedMutex   (NTOSKRNL.EXE.@)
+ */
+DEFINE_FASTCALL1_WRAPPER(KeTryToAcquireGuardedMutex)
+BOOLEAN FASTCALL KeTryToAcquireGuardedMutex(PKGUARDED_MUTEX mutex)
+{
+    TRACE("mutex %p.\n", mutex);
+    if (InterlockedCompareExchange(&mutex->Count, 0, FM_LOCK_BIT) == FM_LOCK_BIT)
+    {
+        /* FIXME: Enter Guarded Region */
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
  *           KeReleaseGuardedMutexUnsafe   (NTOSKRNL.EXE.@)
  */
 DEFINE_FASTCALL1_WRAPPER(KeReleaseGuardedMutexUnsafe)
@@ -1481,4 +1496,144 @@ KDEVICE_QUEUE_ENTRY *WINAPI KeRemoveDeviceQueue( KDEVICE_QUEUE *queue )
     KeReleaseSpinLock( &queue->Lock, irql );
 
     return entry;
+}
+
+/***********************************************************************
+ *           ExEnterCriticalRegionAndAcquireResourceExclusive  (NTOSKRNL.EXE.@)
+ */
+PVOID WINAPI ExEnterCriticalRegionAndAcquireResourceExclusive( ERESOURCE *resource )
+{
+    TRACE("resource %p.\n", resource);
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite( resource, TRUE );
+    return KeGetCurrentThread();
+}
+
+/***********************************************************************
+ *           ExReleaseResourceAndLeaveCriticalRegion  (NTOSKRNL.EXE.@)
+ */
+void WINAPI ExReleaseResourceAndLeaveCriticalRegion( ERESOURCE *resource )
+{
+    TRACE("resource %p.\n", resource);
+    ExReleaseResourceLite( resource );
+    KeLeaveCriticalRegion();
+}
+
+typedef struct _WINE_EX_RUNDOWN_REF
+{
+    ULONG_PTR Count;
+} WINE_EX_RUNDOWN_REF;
+
+#define WINE_EX_RUNDOWN_ACTIVE    ((ULONG_PTR)1)
+#define WINE_EX_RUNDOWN_COUNT_INC ((ULONG_PTR)2)
+
+/***********************************************************************
+ *           ExInitializeRundownProtection  (NTOSKRNL.EXE.@)
+ */
+DEFINE_FASTCALL1_WRAPPER(ExInitializeRundownProtection)
+void FASTCALL ExInitializeRundownProtection( WINE_EX_RUNDOWN_REF *run_ref )
+{
+    TRACE("run_ref %p.\n", run_ref);
+    if (run_ref) run_ref->Count = 0;
+}
+
+/***********************************************************************
+ *           ExReInitializeRundownProtection  (NTOSKRNL.EXE.@)
+ */
+DEFINE_FASTCALL1_WRAPPER(ExReInitializeRundownProtection)
+void FASTCALL ExReInitializeRundownProtection( WINE_EX_RUNDOWN_REF *run_ref )
+{
+    TRACE("run_ref %p.\n", run_ref);
+    if (run_ref) InterlockedExchangePointer( (void **)&run_ref->Count, NULL );
+}
+
+/***********************************************************************
+ *           ExAcquireRundownProtectionEx  (NTOSKRNL.EXE.@)
+ */
+DEFINE_FASTCALL_WRAPPER(ExAcquireRundownProtectionEx, 8)
+BOOLEAN FASTCALL ExAcquireRundownProtectionEx( WINE_EX_RUNDOWN_REF *run_ref, ULONG count )
+{
+    ULONG_PTR cur, next;
+
+    TRACE("run_ref %p, count %lu.\n", run_ref, count);
+    if (!run_ref) return FALSE;
+    for (;;)
+    {
+        cur = run_ref->Count;
+        if (cur & WINE_EX_RUNDOWN_ACTIVE) return FALSE;
+        next = cur + ((ULONG_PTR)count * WINE_EX_RUNDOWN_COUNT_INC);
+        if (InterlockedCompareExchangePointer( (void **)&run_ref->Count, (void *)next, (void *)cur ) == (void *)cur)
+            return TRUE;
+    }
+}
+
+/***********************************************************************
+ *           ExAcquireRundownProtection  (NTOSKRNL.EXE.@)
+ */
+DEFINE_FASTCALL1_WRAPPER(ExAcquireRundownProtection)
+BOOLEAN FASTCALL ExAcquireRundownProtection( WINE_EX_RUNDOWN_REF *run_ref )
+{
+    return ExAcquireRundownProtectionEx( run_ref, 1 );
+}
+
+/***********************************************************************
+ *           ExReleaseRundownProtectionEx  (NTOSKRNL.EXE.@)
+ */
+DEFINE_FASTCALL_WRAPPER(ExReleaseRundownProtectionEx, 8)
+void FASTCALL ExReleaseRundownProtectionEx( WINE_EX_RUNDOWN_REF *run_ref, ULONG count )
+{
+    ULONG_PTR cur, next, dec;
+
+    TRACE("run_ref %p, count %lu.\n", run_ref, count);
+    if (!run_ref) return;
+    dec = (ULONG_PTR)count * WINE_EX_RUNDOWN_COUNT_INC;
+    for (;;)
+    {
+        cur = run_ref->Count;
+        if ((cur & ~WINE_EX_RUNDOWN_ACTIVE) < dec) return;
+        next = cur - dec;
+        if (InterlockedCompareExchangePointer( (void **)&run_ref->Count, (void *)next, (void *)cur ) == (void *)cur)
+            return;
+    }
+}
+
+/***********************************************************************
+ *           ExReleaseRundownProtection  (NTOSKRNL.EXE.@)
+ */
+DEFINE_FASTCALL1_WRAPPER(ExReleaseRundownProtection)
+void FASTCALL ExReleaseRundownProtection( WINE_EX_RUNDOWN_REF *run_ref )
+{
+    ExReleaseRundownProtectionEx( run_ref, 1 );
+}
+
+/***********************************************************************
+ *           ExWaitForRundownProtectionRelease  (NTOSKRNL.EXE.@)
+ */
+DEFINE_FASTCALL1_WRAPPER(ExWaitForRundownProtectionRelease)
+void FASTCALL ExWaitForRundownProtectionRelease( WINE_EX_RUNDOWN_REF *run_ref )
+{
+    ULONG_PTR cur;
+
+    TRACE("run_ref %p.\n", run_ref);
+    if (!run_ref) return;
+    for (;;)
+    {
+        cur = run_ref->Count;
+        if (InterlockedCompareExchangePointer( (void **)&run_ref->Count,
+                                               (void *)(cur | WINE_EX_RUNDOWN_ACTIVE),
+                                               (void *)cur ) == (void *)cur)
+            break;
+    }
+    while (run_ref->Count & ~WINE_EX_RUNDOWN_ACTIVE)
+        Sleep( 1 );
+}
+
+/***********************************************************************
+ *           ExRundownCompleted  (NTOSKRNL.EXE.@)
+ */
+DEFINE_FASTCALL1_WRAPPER(ExRundownCompleted)
+void FASTCALL ExRundownCompleted( WINE_EX_RUNDOWN_REF *run_ref )
+{
+    TRACE("run_ref %p.\n", run_ref);
+    if (run_ref) InterlockedExchangePointer( (void **)&run_ref->Count, (void *)WINE_EX_RUNDOWN_ACTIVE );
 }
