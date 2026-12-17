@@ -4268,6 +4268,117 @@ DWORD WINAPI SetTcpEntry(PMIB_TCPROW pTcpRow)
   return 0;
 }
 
+struct tcp_estats_entry
+{
+    BOOL in_use;
+    BOOL is_v6;
+    TCP_ESTATS_TYPE stats;
+    BYTE key[40];
+    ULONG rw_len;
+    BYTE rw[32];
+};
+
+static struct tcp_estats_entry tcp_estats_cache[64];
+static unsigned int tcp_estats_next_slot;
+static CRITICAL_SECTION tcp_estats_cs;
+static CRITICAL_SECTION_DEBUG tcp_estats_cs_debug =
+{
+    0, 0, &tcp_estats_cs,
+    { &tcp_estats_cs_debug.ProcessLocksList, &tcp_estats_cs_debug.ProcessLocksList },
+    0, 0, { (DWORD_PTR)(__FILE__ ": tcp_estats_cs") }
+};
+static CRITICAL_SECTION tcp_estats_cs = { &tcp_estats_cs_debug, -1, 0, 0, 0, 0 };
+
+static void tcp4_row_key( const MIB_TCPROW *row, BYTE key[40] )
+{
+    memset( key, 0, 40 );
+    memcpy( key + 0, &row->dwLocalAddr, sizeof(row->dwLocalAddr) );
+    memcpy( key + 4, &row->dwLocalPort, sizeof(row->dwLocalPort) );
+    memcpy( key + 8, &row->dwRemoteAddr, sizeof(row->dwRemoteAddr) );
+    memcpy( key + 12, &row->dwRemotePort, sizeof(row->dwRemotePort) );
+}
+
+static void tcp6_row_key( const MIB_TCP6ROW *row, BYTE key[40] )
+{
+    memset( key, 0, 40 );
+    memcpy( key + 0, &row->LocalAddr, sizeof(row->LocalAddr) );
+    memcpy( key + 16, &row->dwLocalPort, sizeof(row->dwLocalPort) );
+    memcpy( key + 20, &row->RemoteAddr, sizeof(row->RemoteAddr) );
+    memcpy( key + 36, &row->dwRemotePort, sizeof(row->dwRemotePort) );
+}
+
+static ULONG get_tcp_estats_common( BOOL is_v6, const BYTE key[40], TCP_ESTATS_TYPE stats,
+                                    UCHAR *rw, ULONG rw_version, ULONG rw_size,
+                                    UCHAR *ro_static, ULONG ro_static_version, ULONG ro_static_size,
+                                    UCHAR *ro_dynamic, ULONG ro_dynamic_version, ULONG ro_dynamic_size )
+{
+    unsigned int i;
+
+    if (stats >= TcpConnectionEstatsMaximum) return ERROR_INVALID_PARAMETER;
+    if ((rw && rw_version) || (ro_static && ro_static_version) || (ro_dynamic && ro_dynamic_version))
+        return ERROR_INVALID_PARAMETER;
+
+    if (rw && rw_size) memset( rw, 0, rw_size );
+    if (ro_static && ro_static_size) memset( ro_static, 0, ro_static_size );
+    if (ro_dynamic && ro_dynamic_size) memset( ro_dynamic, 0, ro_dynamic_size );
+
+    if (rw && rw_size)
+    {
+        EnterCriticalSection( &tcp_estats_cs );
+        for (i = 0; i < ARRAY_SIZE(tcp_estats_cache); i++)
+        {
+            if (tcp_estats_cache[i].in_use && tcp_estats_cache[i].is_v6 == is_v6 &&
+                tcp_estats_cache[i].stats == stats && !memcmp( tcp_estats_cache[i].key, key, 40 ))
+            {
+                ULONG copy_len = min( rw_size, tcp_estats_cache[i].rw_len );
+                memcpy( rw, tcp_estats_cache[i].rw, copy_len );
+                break;
+            }
+        }
+        LeaveCriticalSection( &tcp_estats_cs );
+    }
+    return NO_ERROR;
+}
+
+static DWORD set_tcp_estats_common( BOOL is_v6, const BYTE key[40], TCP_ESTATS_TYPE state,
+                                    const BYTE *rw, ULONG version, ULONG size, ULONG offset )
+{
+    unsigned int i, slot;
+
+    if (state >= TcpConnectionEstatsMaximum || version != 0 || !rw || !size || offset >= size)
+        return ERROR_INVALID_PARAMETER;
+
+    EnterCriticalSection( &tcp_estats_cs );
+    slot = ARRAY_SIZE(tcp_estats_cache);
+    for (i = 0; i < ARRAY_SIZE(tcp_estats_cache); i++)
+    {
+        if (tcp_estats_cache[i].in_use && tcp_estats_cache[i].is_v6 == is_v6 &&
+            tcp_estats_cache[i].stats == state && !memcmp( tcp_estats_cache[i].key, key, 40 ))
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == ARRAY_SIZE(tcp_estats_cache))
+    {
+        slot = tcp_estats_next_slot++ % ARRAY_SIZE(tcp_estats_cache);
+        memset( &tcp_estats_cache[slot], 0, sizeof(tcp_estats_cache[slot]) );
+        tcp_estats_cache[slot].in_use = TRUE;
+        tcp_estats_cache[slot].is_v6 = is_v6;
+        tcp_estats_cache[slot].stats = state;
+        memcpy( tcp_estats_cache[slot].key, key, 40 );
+    }
+    if (offset < sizeof(tcp_estats_cache[slot].rw))
+    {
+        ULONG copy_len = min( size - offset, (ULONG)sizeof(tcp_estats_cache[slot].rw) - offset );
+        memcpy( tcp_estats_cache[slot].rw + offset, rw + offset, copy_len );
+        if (offset + copy_len > tcp_estats_cache[slot].rw_len)
+            tcp_estats_cache[slot].rw_len = offset + copy_len;
+    }
+    LeaveCriticalSection( &tcp_estats_cs );
+    return NO_ERROR;
+}
+
 /***********************************************************************
  *    GetPerTcpConnectionEStats (IPHLPAPI.@)
  */
@@ -4276,9 +4387,15 @@ ULONG WINAPI GetPerTcpConnectionEStats(MIB_TCPROW *row, TCP_ESTATS_TYPE stats, U
                                        ULONG ro_static_size, UCHAR *ro_dynamic, ULONG ro_dynamic_version,
                                        ULONG ro_dynamic_size)
 {
-    FIXME( "(%p, %d, %p, %ld, %ld, %p, %ld, %ld, %p, %ld, %ld): stub\n", row, stats, rw, rw_version, rw_size,
+    BYTE key[40];
+
+    TRACE( "(%p, %d, %p, %ld, %ld, %p, %ld, %ld, %p, %ld, %ld)\n", row, stats, rw, rw_version, rw_size,
            ro_static, ro_static_version, ro_static_size, ro_dynamic, ro_dynamic_version, ro_dynamic_size );
-    return ERROR_CALL_NOT_IMPLEMENTED;
+    if (!row) return ERROR_INVALID_PARAMETER;
+    tcp4_row_key( row, key );
+    return get_tcp_estats_common( FALSE, key, stats, rw, rw_version, rw_size,
+                                  ro_static, ro_static_version, ro_static_size,
+                                  ro_dynamic, ro_dynamic_version, ro_dynamic_size );
 }
 
 /***********************************************************************
@@ -4289,9 +4406,15 @@ ULONG WINAPI GetPerTcp6ConnectionEStats(MIB_TCP6ROW *row, TCP_ESTATS_TYPE stats,
                                         ULONG ro_static_size, UCHAR *ro_dynamic, ULONG ro_dynamic_version,
                                         ULONG ro_dynamic_size)
 {
-    FIXME( "(%p, %d, %p, %ld, %ld, %p, %ld, %ld, %p, %ld, %ld): stub\n", row, stats, rw, rw_version, rw_size,
+    BYTE key[40];
+
+    TRACE( "(%p, %d, %p, %ld, %ld, %p, %ld, %ld, %p, %ld, %ld)\n", row, stats, rw, rw_version, rw_size,
            ro_static, ro_static_version, ro_static_size, ro_dynamic, ro_dynamic_version, ro_dynamic_size );
-    return ERROR_CALL_NOT_IMPLEMENTED;
+    if (!row) return ERROR_INVALID_PARAMETER;
+    tcp6_row_key( row, key );
+    return get_tcp_estats_common( TRUE, key, stats, rw, rw_version, rw_size,
+                                  ro_static, ro_static_version, ro_static_size,
+                                  ro_dynamic, ro_dynamic_version, ro_dynamic_size );
 }
 
 /******************************************************************
@@ -4300,9 +4423,13 @@ ULONG WINAPI GetPerTcp6ConnectionEStats(MIB_TCP6ROW *row, TCP_ESTATS_TYPE stats,
 DWORD WINAPI SetPerTcpConnectionEStats(PMIB_TCPROW row, TCP_ESTATS_TYPE state, PBYTE rw,
                                        ULONG version, ULONG size, ULONG offset)
 {
-  FIXME("(row %p, state %d, rw %p, version %lu, size %lu, offset %lu): stub\n",
-        row, state, rw, version, size, offset);
-  return ERROR_NOT_SUPPORTED;
+    BYTE key[40];
+
+    TRACE("(row %p, state %d, rw %p, version %lu, size %lu, offset %lu)\n",
+          row, state, rw, version, size, offset);
+    if (!row) return ERROR_INVALID_PARAMETER;
+    tcp4_row_key( row, key );
+    return set_tcp_estats_common( FALSE, key, state, rw, version, size, offset );
 }
 
 /******************************************************************
@@ -4311,9 +4438,13 @@ DWORD WINAPI SetPerTcpConnectionEStats(PMIB_TCPROW row, TCP_ESTATS_TYPE state, P
 DWORD WINAPI SetPerTcp6ConnectionEStats(MIB_TCP6ROW *row, TCP_ESTATS_TYPE state, BYTE *rw,
                                         ULONG version, ULONG size, ULONG offset)
 {
-    FIXME("(row %p, state %d, rw %p, version %lu, size %lu, offset %lu): stub\n",
+    BYTE key[40];
+
+    TRACE("(row %p, state %d, rw %p, version %lu, size %lu, offset %lu)\n",
           row, state, rw, version, size, offset);
-    return ERROR_NOT_SUPPORTED;
+    if (!row) return ERROR_INVALID_PARAMETER;
+    tcp6_row_key( row, key );
+    return set_tcp_estats_common( TRUE, key, state, rw, version, size, offset );
 }
 
 /******************************************************************

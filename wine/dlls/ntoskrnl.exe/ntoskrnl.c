@@ -59,6 +59,39 @@ static TP_POOL *dpc_call_tp;
 static TP_CALLBACK_ENVIRON dpc_call_tpe;
 DECLARE_CRITICAL_SECTION(dpc_call_cs);
 static DWORD dpc_call_tls_index;
+static DWORD dpc_target_cpu_tls = TLS_OUT_OF_INDEXES;
+static DWORD current_irql_tls = TLS_OUT_OF_INDEXES;
+
+DECLARE_CRITICAL_SECTION(queued_dpc_cs);
+static CONDITION_VARIABLE queued_dpc_cv = CONDITION_VARIABLE_INIT;
+static LONG active_queued_dpcs;
+
+struct queued_dpc_work
+{
+    KDPC *dpc;
+    void *arg1;
+    void *arg2;
+    BOOL cancelled;
+};
+
+#ifndef PASSIVE_LEVEL
+#define PASSIVE_LEVEL 0
+#endif
+#ifndef DISPATCH_LEVEL
+#define DISPATCH_LEVEL 2
+#endif
+
+static KIRQL get_thread_irql( void )
+{
+    if (current_irql_tls == TLS_OUT_OF_INDEXES) return PASSIVE_LEVEL;
+    return (KIRQL)(ULONG_PTR)TlsGetValue( current_irql_tls );
+}
+
+static void set_thread_irql( KIRQL irql )
+{
+    if (current_irql_tls != TLS_OUT_OF_INDEXES)
+        TlsSetValue( current_irql_tls, (void *)(ULONG_PTR)irql );
+}
 
 /* tid of the thread running client request */
 static DWORD request_thread;
@@ -329,6 +362,7 @@ struct directory_object
 static struct _OBJECT_TYPE directory_type;
 static DRIVER_OBJECT *resident_kernel_driver;
 static DRIVER_OBJECT *resident_pci_driver;
+static DRIVER_OBJECT *resident_hidusb_driver;
 static BYTE *synthetic_pci_image;
 DECLARE_CRITICAL_SECTION(resident_driver_cs);
 
@@ -408,6 +442,37 @@ static DRIVER_OBJECT *get_resident_pci_driver( void )
     return resident_pci_driver;
 }
 
+static DRIVER_OBJECT *get_resident_hidusb_driver( void )
+{
+    EnterCriticalSection( &resident_driver_cs );
+    if (!resident_hidusb_driver)
+    {
+        HMODULE nt_mod = GetModuleHandleW( L"ntoskrnl.exe" );
+        LDR_DATA_TABLE_ENTRY *ldr = nt_mod ? find_ldr_module( nt_mod ) : NULL;
+        DRIVER_OBJECT *drv = alloc_kernel_object( IoDriverObjectType, NULL, sizeof(*drv), 1 );
+        if (drv)
+        {
+            static const WCHAR hidusb_name[] = L"\\Driver\\hidusb";
+            unsigned int i;
+
+            drv->Type = 4;
+            drv->Size = sizeof(*drv);
+            drv->DriverSection = ldr;
+            if (ldr)
+            {
+                drv->DriverStart = ldr->DllBase;
+                drv->DriverSize = ldr->SizeOfImage;
+            }
+            RtlInitUnicodeString( &drv->DriverName, hidusb_name );
+            for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
+                drv->MajorFunction[i] = unhandled_irp;
+            resident_hidusb_driver = drv;
+        }
+    }
+    LeaveCriticalSection( &resident_driver_cs );
+    return resident_hidusb_driver;
+}
+
 static DRIVER_OBJECT *get_resident_kernel_driver( void )
 {
     EnterCriticalSection( &resident_driver_cs );
@@ -472,6 +537,7 @@ static void *create_directory_object( HANDLE handle )
         struct wine_driver *driver;
         DRIVER_OBJECT *resident = get_resident_kernel_driver();
         DRIVER_OBJECT *pci_drv = get_resident_pci_driver();
+        DRIVER_OBJECT *hidusb_drv = get_resident_hidusb_driver();
 
         EnterCriticalSection( &drivers_cs );
         WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
@@ -484,6 +550,8 @@ static void *create_directory_object( HANDLE handle )
             directory_insert_object( dir, &resident->DriverName, resident );
         if (pci_drv)
             directory_insert_object( dir, &pci_drv->DriverName, pci_drv );
+        if (hidusb_drv)
+            directory_insert_object( dir, &hidusb_drv->DriverName, hidusb_drv );
     }
     return dir;
 }
@@ -3531,12 +3599,132 @@ LONG WINAPI KeInsertQueue(PRKQUEUE Queue, PLIST_ENTRY Entry)
     return 0;
 }
 
+static void CALLBACK queued_dpc_callback( PTP_CALLBACK_INSTANCE instance, void *context )
+{
+    struct queued_dpc_work *work = context;
+    KDPC *dpc = NULL;
+    PKDEFERRED_ROUTINE routine = NULL;
+    void *dpc_ctx = NULL, *arg1 = NULL, *arg2 = NULL;
+    USHORT number = 0;
+    BOOL run = FALSE;
+
+    EnterCriticalSection( &queued_dpc_cs );
+    if (!work->cancelled && work->dpc)
+    {
+        dpc = work->dpc;
+        routine = dpc->DeferredRoutine;
+        dpc_ctx = dpc->DeferredContext;
+        arg1 = work->arg1;
+        arg2 = work->arg2;
+        number = dpc->Number;
+        if (dpc->DpcData == work) dpc->DpcData = NULL;
+        run = (routine != NULL);
+    }
+    LeaveCriticalSection( &queued_dpc_cs );
+
+    if (run)
+    {
+        KIRQL old_irql = get_thread_irql();
+        void *old_cpu_tls = (dpc_target_cpu_tls != TLS_OUT_OF_INDEXES) ? TlsGetValue( dpc_target_cpu_tls ) : NULL;
+        GROUP_AFFINITY old_aff = {0}, new_aff = {0};
+        BOOL aff_changed = FALSE;
+
+        if (number >= 0x800)
+        {
+            ULONG target_cpu = number - 0x800;
+            if (dpc_target_cpu_tls != TLS_OUT_OF_INDEXES)
+                TlsSetValue( dpc_target_cpu_tls, (void *)(ULONG_PTR)(target_cpu + 1) );
+            if (target_cpu < 64 &&
+                !NtQueryInformationThread( GetCurrentThread(), ThreadGroupInformation, &old_aff, sizeof(old_aff), NULL ))
+            {
+                new_aff.Mask = (KAFFINITY)1 << target_cpu;
+                if (!NtSetInformationThread( GetCurrentThread(), ThreadGroupInformation, &new_aff, sizeof(new_aff) ))
+                    aff_changed = TRUE;
+            }
+        }
+
+        set_thread_irql( DISPATCH_LEVEL );
+        routine( dpc, dpc_ctx, arg1, arg2 );
+        set_thread_irql( old_irql );
+
+        if (aff_changed)
+            NtSetInformationThread( GetCurrentThread(), ThreadGroupInformation, &old_aff, sizeof(old_aff) );
+        if (dpc_target_cpu_tls != TLS_OUT_OF_INDEXES)
+            TlsSetValue( dpc_target_cpu_tls, old_cpu_tls );
+    }
+
+    EnterCriticalSection( &queued_dpc_cs );
+    if (--active_queued_dpcs == 0)
+        WakeAllConditionVariable( &queued_dpc_cv );
+    LeaveCriticalSection( &queued_dpc_cs );
+
+    free( work );
+}
+
 /***********************************************************************
  *           KeInsertQueueDpc   (NTOSKRNL.EXE.@)
  */
 BOOLEAN WINAPI KeInsertQueueDpc(PRKDPC Dpc, PVOID SystemArgument1, PVOID SystemArgument2)
 {
-    FIXME( "stub: (%p %p %p)\n", Dpc, SystemArgument1, SystemArgument2 );
+    struct queued_dpc_work *work;
+
+    TRACE( "(%p %p %p)\n", Dpc, SystemArgument1, SystemArgument2 );
+
+    if (!Dpc || !Dpc->DeferredRoutine) return FALSE;
+
+    EnterCriticalSection( &queued_dpc_cs );
+    if (Dpc->DpcData)
+    {
+        LeaveCriticalSection( &queued_dpc_cs );
+        return FALSE;
+    }
+    if (!(work = malloc( sizeof(*work) )))
+    {
+        LeaveCriticalSection( &queued_dpc_cs );
+        return FALSE;
+    }
+    work->dpc = Dpc;
+    work->arg1 = SystemArgument1;
+    work->arg2 = SystemArgument2;
+    work->cancelled = FALSE;
+    Dpc->SystemArgument1 = SystemArgument1;
+    Dpc->SystemArgument2 = SystemArgument2;
+    Dpc->DpcData = work;
+    active_queued_dpcs++;
+
+    if (!TrySubmitThreadpoolCallback( queued_dpc_callback, work, NULL ))
+    {
+        Dpc->DpcData = NULL;
+        if (--active_queued_dpcs == 0)
+            WakeAllConditionVariable( &queued_dpc_cv );
+        LeaveCriticalSection( &queued_dpc_cs );
+        free( work );
+        return FALSE;
+    }
+    LeaveCriticalSection( &queued_dpc_cs );
+    return TRUE;
+}
+
+/***********************************************************************
+ *           KeRemoveQueueDpc   (NTOSKRNL.EXE.@)
+ */
+BOOLEAN WINAPI KeRemoveQueueDpc(PRKDPC Dpc)
+{
+    struct queued_dpc_work *work;
+
+    TRACE( "(%p)\n", Dpc );
+    if (!Dpc) return FALSE;
+
+    EnterCriticalSection( &queued_dpc_cs );
+    work = Dpc->DpcData;
+    if (!work)
+    {
+        LeaveCriticalSection( &queued_dpc_cs );
+        return FALSE;
+    }
+    work->cancelled = TRUE;
+    Dpc->DpcData = NULL;
+    LeaveCriticalSection( &queued_dpc_cs );
     return TRUE;
 }
 
@@ -4270,6 +4458,9 @@ NTSTATUS WINAPI ObReferenceObjectByName( UNICODE_STRING *ObjectName,
             else if (ObjectName->Length == 15 * sizeof(WCHAR) &&
                      !wcsnicmp( ObjectName->Buffer, L"\\Driver\\WMIxWDM", 15 ))
                 resident = get_resident_kernel_driver();
+            else if (ObjectName->Length == 14 * sizeof(WCHAR) &&
+                     !wcsnicmp( ObjectName->Buffer, L"\\Driver\\hidusb", 14 ))
+                resident = get_resident_hidusb_driver();
             if (resident)
             {
                 ObReferenceObject( *Object = resident );
@@ -5534,9 +5725,13 @@ MM_SYSTEMSIZE WINAPI MmQuerySystemSize(void)
  */
 void WINAPI KeInitializeDpc(KDPC *dpc, PKDEFERRED_ROUTINE deferred_routine, void *deferred_context)
 {
-    FIXME("dpc %p, deferred_routine %p, deferred_context %p semi-stub.\n",
-            dpc, deferred_routine, deferred_context);
+    TRACE("dpc %p, deferred_routine %p, deferred_context %p.\n",
+          dpc, deferred_routine, deferred_context);
 
+    if (!dpc) return;
+    memset( dpc, 0, sizeof(*dpc) );
+    dpc->Type = 19; /* DpcObject */
+    dpc->Importance = MediumImportance;
     dpc->DeferredRoutine = deferred_routine;
     dpc->DeferredContext = deferred_context;
 }
@@ -5546,7 +5741,8 @@ void WINAPI KeInitializeDpc(KDPC *dpc, PKDEFERRED_ROUTINE deferred_routine, void
  */
 VOID WINAPI KeSetImportanceDpc(PRKDPC dpc, KDPC_IMPORTANCE importance)
 {
-    FIXME("%p, %d stub\n", dpc, importance);
+    TRACE("%p, %d\n", dpc, importance);
+    if (dpc) dpc->Importance = (UCHAR)importance;
 }
 
 /***********************************************************************
@@ -5554,7 +5750,9 @@ VOID WINAPI KeSetImportanceDpc(PRKDPC dpc, KDPC_IMPORTANCE importance)
  */
 VOID WINAPI KeSetTargetProcessorDpcEx(PRKDPC dpc, PPROCESSOR_NUMBER process_number)
 {
-    FIXME("%p, %p stub\n", dpc, process_number);
+    TRACE("%p, %p\n", dpc, process_number);
+    if (dpc && process_number)
+        dpc->Number = (USHORT)(0x800 + process_number->Number);
 }
 
 /***********************************************************************
@@ -5562,7 +5760,8 @@ VOID WINAPI KeSetTargetProcessorDpcEx(PRKDPC dpc, PPROCESSOR_NUMBER process_numb
  */
 VOID WINAPI KeSetTargetProcessorDpc(PRKDPC dpc, CCHAR number)
 {
-    FIXME("%p, %d stub\n", dpc, number);
+    TRACE("%p, %d\n", dpc, number);
+    if (dpc) dpc->Number = (USHORT)(0x800 + (UCHAR)number);
 }
 
 /***********************************************************************
@@ -5570,9 +5769,13 @@ VOID WINAPI KeSetTargetProcessorDpc(PRKDPC dpc, CCHAR number)
  */
 ULONG WINAPI KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER process_number)
 {
-    ULONG cur_number = NtGetCurrentProcessorNumber();
+    ULONG cur_number;
+    void *dpc_cpu = (dpc_target_cpu_tls != TLS_OUT_OF_INDEXES) ? TlsGetValue( dpc_target_cpu_tls ) : NULL;
 
-    FIXME("%p semi-stub\n", process_number);
+    if (dpc_cpu) cur_number = (ULONG)((ULONG_PTR)dpc_cpu - 1);
+    else cur_number = NtGetCurrentProcessorNumber();
+
+    TRACE("%p -> %lu\n", process_number, cur_number);
 
     if (process_number)
     {
@@ -5589,7 +5792,8 @@ ULONG WINAPI KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER process_number)
  */
 KAFFINITY WINAPI KeQueryGroupAffinity(USHORT group_number)
 {
-    FIXME("%u stub\n", group_number);
+    TRACE("%u\n", group_number);
+    if (group_number == 0) return KeQueryActiveProcessors();
     return 0;
 }
 
@@ -6730,7 +6934,77 @@ NTSTATUS WINAPI SeLocateProcessImageName(PEPROCESS process, UNICODE_STRING **ima
  */
 void WINAPI KeFlushQueuedDpcs(void)
 {
-    FIXME("stub!\n");
+    TRACE("\n");
+    EnterCriticalSection( &queued_dpc_cs );
+    while (active_queued_dpcs > 0)
+        SleepConditionVariableCS( &queued_dpc_cv, &queued_dpc_cs, INFINITE );
+    LeaveCriticalSection( &queued_dpc_cs );
+}
+
+/*********************************************************************
+ *           MmSecureVirtualMemory    (NTOSKRNL.@)
+ */
+HANDLE WINAPI MmSecureVirtualMemory( void *address, SIZE_T size, ULONG probe_mode )
+{
+    TRACE( "(%p, %Ix, %#lx)\n", address, size, probe_mode );
+    if (!address || !size) return NULL;
+    return address;
+}
+
+/*********************************************************************
+ *           MmSecureVirtualMemoryEx    (NTOSKRNL.@)
+ */
+HANDLE WINAPI MmSecureVirtualMemoryEx( void *address, SIZE_T size, ULONG probe_mode, ULONG flags )
+{
+    TRACE( "(%p, %Ix, %#lx, %#lx)\n", address, size, probe_mode, flags );
+    return MmSecureVirtualMemory( address, size, probe_mode );
+}
+
+/*********************************************************************
+ *           MmUnsecureVirtualMemory    (NTOSKRNL.@)
+ */
+void WINAPI MmUnsecureVirtualMemory( HANDLE secure_handle )
+{
+    TRACE( "(%p)\n", secure_handle );
+}
+
+/*********************************************************************
+ *           VslGetSecurePciEnabled    (NTOSKRNL.@)
+ */
+BOOLEAN WINAPI VslGetSecurePciEnabled( void )
+{
+    TRACE( "\n" );
+    return FALSE;
+}
+
+/*********************************************************************
+ *           HalGetEnvironmentVariableEx    (NTOSKRNL.@)
+ */
+NTSTATUS WINAPI HalGetEnvironmentVariableEx( UNICODE_STRING *variable_name, GUID *vendor_guid,
+                                             void *value, ULONG *value_length, ULONG *attributes )
+{
+    TRACE( "(%s, %s, %p, %p, %p)\n", debugstr_us(variable_name), debugstr_guid(vendor_guid),
+           value, value_length, attributes );
+    if (value_length) *value_length = 0;
+    return (NTSTATUS)0xC0000100; /* STATUS_VARIABLE_NOT_FOUND */
+}
+
+/*********************************************************************
+ *           DbgCommandString    (NTOSKRNL.@)
+ */
+NTSTATUS WINAPI DbgCommandString( const char *name, const char *command )
+{
+    TRACE( "(%s, %s)\n", debugstr_a(name), debugstr_a(command) );
+    return STATUS_SUCCESS;
+}
+
+/*********************************************************************
+ *           SeSetAuditParameter    (NTOSKRNL.@)
+ */
+NTSTATUS WINAPI SeSetAuditParameter( void *audit_params, ULONG type, ULONG index, void *data )
+{
+    TRACE( "(%p, %lu, %lu, %p)\n", audit_params, type, index, data );
+    return STATUS_SUCCESS;
 }
 
 /*********************************************************************
@@ -7667,18 +7941,23 @@ KPROCESSOR_MODE WINAPI ExGetPreviousMode(void)
 
 void WINAPI KfRaiseIrql(KIRQL new, KIRQL *old)
 {
-    FIXME("new %u old %p: stub.\n", new, old);
+    KIRQL prev = get_thread_irql();
+    TRACE("new %u old %p (prev %u)\n", new, old, prev);
+    if (old) *old = prev;
+    set_thread_irql( new );
 }
 
 void WINAPI KeLowerIrql(KIRQL new)
 {
-    FIXME("new %u: stub.\n", new);
+    TRACE("new %u\n", new);
+    set_thread_irql( new );
 }
 
 KIRQL WINAPI KeGetCurrentIrql(void)
 {
-    FIXME("stub.\n");
-    return 0;
+    KIRQL cur = get_thread_irql();
+    TRACE("-> %u\n", cur);
+    return cur;
 }
 
 #endif
@@ -8064,6 +8343,8 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
         NtBuildNumber = NtCurrentTeb()->Peb->OSBuildNumber;
         ntoskrnl_heap = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 );
         dpc_call_tls_index = TlsAlloc();
+        dpc_target_cpu_tls = TlsAlloc();
+        current_irql_tls = TlsAlloc();
         LdrRegisterDllNotification( 0, ldr_notify_callback, NULL, &ldr_notify_cookie );
         break;
     case DLL_THREAD_ATTACH:
@@ -8085,6 +8366,10 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
 #endif
         if (ob_callback_reentry_tls != TLS_OUT_OF_INDEXES)
             TlsFree( ob_callback_reentry_tls );
+        if (dpc_target_cpu_tls != TLS_OUT_OF_INDEXES)
+            TlsFree( dpc_target_cpu_tls );
+        if (current_irql_tls != TLS_OUT_OF_INDEXES)
+            TlsFree( current_irql_tls );
         HeapDestroy( ntoskrnl_heap );
         RtlRemoveVectoredExceptionHandler( handler );
         break;

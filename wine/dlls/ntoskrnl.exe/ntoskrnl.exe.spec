@@ -150,6 +150,7 @@
 @ stdcall CmUnRegisterCallback(int64)
 @ stdcall DbgBreakPoint()
 @ stub DbgBreakPointWithStatus
+@ stdcall DbgCommandString(str str)
 @ stub DbgLoadImageSymbols
 @ varargs DbgPrint(str)
 @ varargs DbgPrintEx(long long str)
@@ -336,6 +337,7 @@
 @ stub FsRtlUninitializeMcb
 @ stub FsRtlUninitializeOplock
 @ stub HalDispatchTable
+@ stdcall HalGetEnvironmentVariableEx(ptr ptr ptr ptr ptr)
 @ stub HalPrivateDispatchTable
 @ stub HeadlessDispatch
 @ stdcall InbvAcquireDisplayOwnership()
@@ -668,7 +670,7 @@
 @ stdcall KeRemoveDeviceQueue(ptr)
 @ stub KeRemoveEntryDeviceQueue
 @ stub KeRemoveQueue
-@ stub KeRemoveQueueDpc
+@ stdcall KeRemoveQueueDpc(ptr)
 @ stub KeRemoveSystemServiceTable
 @ stdcall KeResetEvent(ptr)
 @ stub KeRestoreFloatingPointState
@@ -791,7 +793,8 @@
 @ stub MmRemovePhysicalMemory
 @ stdcall MmResetDriverPaging(ptr)
 @ stub MmSectionObjectType
-@ stub MmSecureVirtualMemory
+@ stdcall MmSecureVirtualMemory(ptr long long)
+@ stdcall MmSecureVirtualMemoryEx(ptr long long long)
 @ stub MmSetAddressRangeModified
 @ stub MmSetBankedSection
 @ stub MmSizeOfMdl
@@ -806,7 +809,7 @@
 @ stub MmUnmapViewInSessionSpace
 @ stub MmUnmapViewInSystemSpace
 @ stub MmUnmapViewOfSection
-@ stub MmUnsecureVirtualMemory
+@ stdcall MmUnsecureVirtualMemory(ptr)
 @ stub MmUserProbeAddress
 @ extern NlsAnsiCodePage ntdll.NlsAnsiCodePage
 @ stub NlsLeadByteInfo
@@ -1404,6 +1407,7 @@
 @ stub SeReleaseSecurityDescriptor
 @ stub SeReleaseSubjectContext
 @ stub SeSetAccessStateGenericMapping
+@ stdcall SeSetAuditParameter(ptr long long ptr)
 @ stub SeSetSecurityDescriptorInfo
 @ stub SeSetSecurityDescriptorInfoEx
 @ stdcall SeSinglePrivilegeCheck(int64 long)
@@ -1422,6 +1426,7 @@
 @ stub VfFailDriver
 @ stub VfFailSystemBIOS
 @ stub VfIsVerificationEnabled
+@ stdcall VslGetSecurePciEnabled()
 @ stub WRITE_REGISTER_BUFFER_UCHAR
 @ stub WRITE_REGISTER_BUFFER_ULONG
 @ stub WRITE_REGISTER_BUFFER_USHORT
