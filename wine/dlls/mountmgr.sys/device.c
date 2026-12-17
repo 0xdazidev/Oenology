@@ -79,14 +79,18 @@ enum fs_type
 
 struct disk_device
 {
-    enum device_type      type;        /* drive type */
-    DEVICE_OBJECT        *dev_obj;     /* disk device allocated for this volume */
-    UNICODE_STRING        name;        /* device name */
-    UNICODE_STRING        symlink;     /* device symlink if any */
-    STORAGE_DEVICE_NUMBER devnum;      /* device number info */
-    char                 *unix_device; /* unix device path */
-    char                 *disk_serial; /* disk serial number */
-    struct volume        *volume;      /* associated volume */
+    enum device_type      type;          /* drive type */
+    DEVICE_OBJECT        *dev_obj;       /* disk device allocated for this volume */
+    UNICODE_STRING        name;          /* device name */
+    UNICODE_STRING        symlink;       /* device symlink if any */
+    STORAGE_DEVICE_NUMBER devnum;        /* device number info */
+    char                 *unix_device;   /* unix device path */
+    char                 *disk_serial;   /* disk serial number */
+    char                 *disk_vendor;   /* disk vendor id */
+    char                 *disk_product;  /* disk product id */
+    char                 *disk_revision; /* disk product revision */
+    UINT                  bus_type;      /* STORAGE_BUS_TYPE */
+    struct volume        *volume;        /* associated volume */
 };
 
 struct volume
@@ -739,6 +743,9 @@ static void delete_disk_device( struct disk_device *device )
     }
     free( device->unix_device );
     free( device->disk_serial );
+    free( device->disk_vendor );
+    free( device->disk_product );
+    free( device->disk_revision );
     RtlFreeUnicodeString( &device->name );
     IoDeleteDevice( device->dev_obj );
 }
@@ -946,25 +953,47 @@ static BOOL get_volume_device_info( struct volume *volume )
     return TRUE;
 }
 
-/* set disk serial for dos devices that reside on a given Unix device */
+/* set disk serial and hardware properties for dos devices that reside on a given Unix device */
 static void set_dos_devices_disk_serial( struct volume *volume )
 {
     unsigned int devices;
     struct dos_drive *drive;
+    struct disk_device *src = volume->device;
     struct get_volume_dos_devices_params params = { volume->unix_mount, &devices };
 
-    if (!volume->device->disk_serial || !volume->unix_mount || MOUNTMGR_CALL( get_volume_dos_devices, &params ))
+    if ((!src->disk_serial && !src->disk_product && !src->disk_vendor) ||
+        !volume->unix_mount || MOUNTMGR_CALL( get_volume_dos_devices, &params ))
         return;
 
     LIST_FOR_EACH_ENTRY( drive, &drives_list, struct dos_drive, entry )
     {
+        struct disk_device *dst = drive->volume->device;
         /* drives mapped to Unix devices already have serial set, if available */
-        if (drive->volume->device->unix_device) continue;
-        /* copy serial if drive resides on this Unix device */
+        if (dst->unix_device) continue;
+        /* copy hardware identity if drive resides on this Unix device */
         if (devices & (1 << drive->drive))
         {
-            free( drive->volume->device->disk_serial );
-            drive->volume->device->disk_serial = strdup( volume->device->disk_serial );
+            if (src->disk_serial)
+            {
+                free( dst->disk_serial );
+                dst->disk_serial = strdup( src->disk_serial );
+            }
+            if (src->disk_vendor)
+            {
+                free( dst->disk_vendor );
+                dst->disk_vendor = strdup( src->disk_vendor );
+            }
+            if (src->disk_product)
+            {
+                free( dst->disk_product );
+                dst->disk_product = strdup( src->disk_product );
+            }
+            if (src->disk_revision)
+            {
+                free( dst->disk_revision );
+                dst->disk_revision = strdup( src->disk_revision );
+            }
+            if (src->bus_type) dst->bus_type = src->bus_type;
         }
     }
 }
@@ -972,7 +1001,7 @@ static void set_dos_devices_disk_serial( struct volume *volume )
 /* change the information for an existing volume */
 static NTSTATUS set_volume_info( struct volume *volume, struct dos_drive *drive, const char *unix_device,
                                  const char *mount_point, enum device_type type, const GUID *guid,
-                                 const char *label, const char *disk_serial )
+                                 const char *label, const char *disk_serial, const struct scsi_info *scsi_info )
 {
     void *id = NULL;
     unsigned int id_len = 0;
@@ -999,9 +1028,23 @@ static NTSTATUS set_volume_info( struct volume *volume, struct dos_drive *drive,
     {
         free( disk_device->unix_device );
         free( disk_device->disk_serial );
+        free( disk_device->disk_vendor );
+        free( disk_device->disk_product );
+        free( disk_device->disk_revision );
+        disk_device->disk_vendor = NULL;
+        disk_device->disk_product = NULL;
+        disk_device->disk_revision = NULL;
+        disk_device->bus_type = 0;
     }
-    disk_device->unix_device = strdup( unix_device );
-    disk_device->disk_serial = strdup( disk_serial );
+    disk_device->unix_device = unix_device ? strdup( unix_device ) : NULL;
+    disk_device->disk_serial = (disk_serial && disk_serial[0]) ? strdup( disk_serial ) : NULL;
+    if (scsi_info)
+    {
+        if (scsi_info->vendor[0]) disk_device->disk_vendor = strdup( scsi_info->vendor );
+        if (scsi_info->product[0]) disk_device->disk_product = strdup( scsi_info->product );
+        if (scsi_info->revision[0]) disk_device->disk_revision = strdup( scsi_info->revision );
+        disk_device->bus_type = scsi_info->bus_type;
+    }
 
     free( volume->unix_mount );
     volume->unix_mount = strdup( mount_point );
@@ -1130,7 +1173,7 @@ static void create_drive_devices(void)
         {
             /* don't reset uuid if we used an existing volume */
             const GUID *guid = volume ? NULL : get_default_uuid(i);
-            set_volume_info( drive->volume, drive, unix_device, link, drive_type, guid, NULL, NULL );
+            set_volume_info( drive->volume, drive, unix_device, link, drive_type, guid, NULL, NULL, NULL );
         }
         if (volume) release_volume( volume );
     }
@@ -1251,7 +1294,7 @@ NTSTATUS add_volume( const char *udi, const char *unix_device, const char *mount
     else status = create_volume( udi, type, &volume );
 
 found:
-    if (!status) status = set_volume_info( volume, NULL, unix_device, mount_point, type, guid, label, disk_serial );
+    if (!status) status = set_volume_info( volume, NULL, unix_device, mount_point, type, guid, label, disk_serial, scsi_info );
     if (!status && scsi_info) create_scsi_entry( volume, scsi_info );
     if (volume) release_volume( volume );
     LeaveCriticalSection( &device_section );
@@ -1280,7 +1323,7 @@ NTSTATUS remove_volume( const char *udi )
 /* create a new dos drive */
 NTSTATUS add_dos_device( int letter, const char *udi, const char *unix_device,
                          const char *mount_point, enum device_type type, const GUID *guid,
-                         const char *label, const struct scsi_info *scsi_info )
+                         const char *disk_serial, const char *label, const struct scsi_info *scsi_info )
 {
     HKEY hkey;
     NTSTATUS status = STATUS_SUCCESS;
@@ -1357,7 +1400,7 @@ found:
         struct set_dosdev_symlink_params params = { dosdev, mount_point };
         MOUNTMGR_CALL( set_dosdev_symlink, &params );
     }
-    set_volume_info( volume, drive, unix_device, mount_point, type, guid, label, NULL );
+    set_volume_info( volume, drive, unix_device, mount_point, type, guid, label, disk_serial, scsi_info );
 
     TRACE( "added device %c: udi %s for %s on %s type %u\n",
            'a' + drive->drive, debugstr_a(udi), debugstr_a(unix_device),
@@ -1612,8 +1655,12 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
     {
         STORAGE_DEVICE_DESCRIPTOR *descriptor;
         DWORD len = sizeof(*descriptor);
+        DWORD pos;
 
-        if (device->disk_serial) len += strlen( device->disk_serial ) + 1;
+        if (device->disk_vendor && device->disk_vendor[0]) len += strlen( device->disk_vendor ) + 1;
+        if (device->disk_product && device->disk_product[0]) len += strlen( device->disk_product ) + 1;
+        if (device->disk_revision && device->disk_revision[0]) len += strlen( device->disk_revision ) + 1;
+        if (device->disk_serial && device->disk_serial[0]) len += strlen( device->disk_serial ) + 1;
 
         if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(STORAGE_DESCRIPTOR_HEADER))
             status = STATUS_INVALID_PARAMETER;
@@ -1627,7 +1674,12 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
         }
         else
         {
-            FIXME( "Faking StorageDeviceProperty data\n" );
+            if (!device->disk_serial && !device->disk_product && !device->disk_vendor)
+                FIXME( "Faking StorageDeviceProperty data\n" );
+            else
+                TRACE( "StorageDeviceProperty vendor=%s product=%s rev=%s serial=%s bus=%u\n",
+                       debugstr_a(device->disk_vendor), debugstr_a(device->disk_product),
+                       debugstr_a(device->disk_revision), debugstr_a(device->disk_serial), device->bus_type );
 
             memset( irp->AssociatedIrp.SystemBuffer, 0, irpsp->Parameters.DeviceIoControl.OutputBufferLength );
             descriptor = irp->AssociatedIrp.SystemBuffer;
@@ -1635,18 +1687,35 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
             descriptor->Size = len;
             descriptor->DeviceType = FILE_DEVICE_DISK;
             descriptor->DeviceTypeModifier = 0;
-            descriptor->RemovableMedia = FALSE;
-            descriptor->CommandQueueing = FALSE;
-            descriptor->VendorIdOffset = 0;
-            descriptor->ProductIdOffset = 0;
-            descriptor->ProductRevisionOffset = 0;
-            descriptor->BusType = BusTypeScsi;
+            descriptor->RemovableMedia = (device->type == DEVICE_FLOPPY || device->type == DEVICE_CDROM || device->type == DEVICE_DVD);
+            descriptor->CommandQueueing = (device->bus_type == BusTypeNvme || device->bus_type == BusTypeSata);
+            descriptor->BusType = device->bus_type ? device->bus_type : BusTypeScsi;
             descriptor->RawPropertiesLength = 0;
-            if (!device->disk_serial) descriptor->SerialNumberOffset = 0;
-            else
+
+            pos = sizeof(*descriptor);
+            if (device->disk_vendor && device->disk_vendor[0])
             {
-                descriptor->SerialNumberOffset = sizeof(*descriptor);
-                strcpy( (char *)descriptor + descriptor->SerialNumberOffset, device->disk_serial );
+                descriptor->VendorIdOffset = pos;
+                strcpy( (char *)descriptor + pos, device->disk_vendor );
+                pos += strlen( device->disk_vendor ) + 1;
+            }
+            if (device->disk_product && device->disk_product[0])
+            {
+                descriptor->ProductIdOffset = pos;
+                strcpy( (char *)descriptor + pos, device->disk_product );
+                pos += strlen( device->disk_product ) + 1;
+            }
+            if (device->disk_revision && device->disk_revision[0])
+            {
+                descriptor->ProductRevisionOffset = pos;
+                strcpy( (char *)descriptor + pos, device->disk_revision );
+                pos += strlen( device->disk_revision ) + 1;
+            }
+            if (device->disk_serial && device->disk_serial[0])
+            {
+                descriptor->SerialNumberOffset = pos;
+                strcpy( (char *)descriptor + pos, device->disk_serial );
+                pos += strlen( device->disk_serial ) + 1;
             }
             irp->IoStatus.Information = len;
             status = STATUS_SUCCESS;

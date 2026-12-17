@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #ifdef __APPLE__
+#include <dlfcn.h>
 #include <DiskArbitration/DiskArbitration.h>
 #include <SystemConfiguration/SCDynamicStoreCopyDHCPInfo.h>
 #include <SystemConfiguration/SCNetworkConfiguration.h>
@@ -60,6 +61,97 @@ typedef struct
 
 #define DKIOCSCSIIDENTIFY _IOR('d', 254, dk_scsi_identify_t)
 
+static void copy_cfstring_trimmed( CFTypeRef val, char *buf, size_t buf_size )
+{
+    char *start, *end;
+
+    buf[0] = 0;
+    if (!val || CFGetTypeID( val ) != CFStringGetTypeID()) return;
+    if (!CFStringGetCString( val, buf, buf_size, kCFStringEncodingASCII ))
+    {
+        buf[0] = 0;
+        return;
+    }
+    start = buf;
+    while (*start == ' ' || *start == '\t') start++;
+    if (start != buf) memmove( buf, start, strlen( start ) + 1 );
+    end = buf + strlen( buf );
+    while (end > buf && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+}
+
+static void query_iokit_disk_info( DADiskRef disk, char *serial, size_t serial_size, struct scsi_info *scsi_info )
+{
+    typedef CFTypeRef (*pIORegistryEntrySearchCFProperty_t)( unsigned int, const char *, CFStringRef, CFAllocatorRef, uint32_t );
+    typedef int (*pIOObjectRelease_t)( unsigned int );
+    static pIORegistryEntrySearchCFProperty_t pIORegistryEntrySearchCFProperty;
+    static pIOObjectRelease_t pIOObjectRelease;
+    static int iokit_inited;
+    unsigned int media;
+    CFDictionaryRef dev_chars, proto_chars;
+    char interconnect[64];
+
+    serial[0] = 0;
+    if (!iokit_inited)
+    {
+        void *handle = dlopen( "/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY );
+        if (handle)
+        {
+            pIORegistryEntrySearchCFProperty = dlsym( handle, "IORegistryEntrySearchCFProperty" );
+            pIOObjectRelease = dlsym( handle, "IOObjectRelease" );
+        }
+        iokit_inited = 1;
+    }
+    if (!pIORegistryEntrySearchCFProperty || !pIOObjectRelease) return;
+
+    media = (unsigned int)DADiskCopyIOMedia( disk );
+    if (!media) return;
+
+    /* kIORegistryIterateRecursively (1) | kIORegistryIterateParents (2) = 3 */
+    dev_chars = pIORegistryEntrySearchCFProperty( media, "IOService", CFSTR("Device Characteristics"),
+                                                  kCFAllocatorDefault, 3 );
+    if (dev_chars)
+    {
+        if (CFGetTypeID( dev_chars ) == CFDictionaryGetTypeID())
+        {
+            copy_cfstring_trimmed( CFDictionaryGetValue( dev_chars, CFSTR("Serial Number") ),
+                                   serial, serial_size );
+            copy_cfstring_trimmed( CFDictionaryGetValue( dev_chars, CFSTR("Vendor Name") ),
+                                   scsi_info->vendor, sizeof(scsi_info->vendor) );
+            copy_cfstring_trimmed( CFDictionaryGetValue( dev_chars, CFSTR("Product Name") ),
+                                   scsi_info->product, sizeof(scsi_info->product) );
+            copy_cfstring_trimmed( CFDictionaryGetValue( dev_chars, CFSTR("Product Revision Level") ),
+                                   scsi_info->revision, sizeof(scsi_info->revision) );
+        }
+        CFRelease( dev_chars );
+    }
+
+    proto_chars = pIORegistryEntrySearchCFProperty( media, "IOService", CFSTR("Protocol Characteristics"),
+                                                    kCFAllocatorDefault, 3 );
+    if (proto_chars)
+    {
+        if (CFGetTypeID( proto_chars ) == CFDictionaryGetTypeID())
+        {
+            copy_cfstring_trimmed( CFDictionaryGetValue( proto_chars, CFSTR("Physical Interconnect") ),
+                                   interconnect, sizeof(interconnect) );
+            if (!strcmp( interconnect, "PCI-Express" ) || !strcmp( interconnect, "Apple Fabric" ))
+                scsi_info->bus_type = 17; /* BusTypeNvme */
+            else if (!strcmp( interconnect, "USB" ))
+                scsi_info->bus_type = 7;  /* BusTypeUsb */
+            else if (!strcmp( interconnect, "SATA" ))
+                scsi_info->bus_type = 11; /* BusTypeSata */
+            else if (!strcmp( interconnect, "SAS" ))
+                scsi_info->bus_type = 10; /* BusTypeSas */
+            else if (!strcmp( interconnect, "Secure Digital" ))
+                scsi_info->bus_type = 12; /* BusTypeSd */
+            else if (!strcmp( interconnect, "Virtual Interface" ))
+                scsi_info->bus_type = 15; /* BusTypeFileBackedVirtual */
+        }
+        CFRelease( proto_chars );
+    }
+
+    pIOObjectRelease( media );
+}
+
 static void appeared_callback( DADiskRef disk, void *context )
 {
     CFDictionaryRef dict = DADiskCopyDescription( disk );
@@ -68,7 +160,9 @@ static void appeared_callback( DADiskRef disk, void *context )
     CFURLRef volume_url;
     char mount_point[PATH_MAX];
     char label[256];
+    char serial[128];
     const char *label_ptr = NULL;
+    const char *serial_ptr = NULL;
     size_t model_len = 0;
     GUID guid, *guid_ptr = NULL;
     enum device_type type = DEVICE_UNKNOWN;
@@ -186,12 +280,21 @@ static void appeared_callback( DADiskRef disk, void *context )
         close( fd );
     }
 
+    query_iokit_disk_info( disk, serial, sizeof(serial), &scsi_info );
+    if (serial[0]) serial_ptr = serial;
+    if (!scsi_info.vendor[0] && (ref = CFDictionaryGetValue( dict, CFSTR("DADeviceVendor") )))
+        copy_cfstring_trimmed( ref, scsi_info.vendor, sizeof(scsi_info.vendor) );
+    if (!scsi_info.product[0] && (ref = CFDictionaryGetValue( dict, CFSTR("DADeviceModel") )))
+        copy_cfstring_trimmed( ref, scsi_info.product, sizeof(scsi_info.product) );
+    if (!scsi_info.revision[0] && (ref = CFDictionaryGetValue( dict, CFSTR("DADeviceRevision") )))
+        copy_cfstring_trimmed( ref, scsi_info.revision, sizeof(scsi_info.revision) );
+
     if (removable)
-        queue_device_op( ADD_DOS_DEVICE, device, device, mount_point, type, guid_ptr, NULL, label_ptr, &scsi_info );
+        queue_device_op( ADD_DOS_DEVICE, device, device, mount_point, type, guid_ptr, serial_ptr, label_ptr, &scsi_info );
     else if (!internal && strcmp( mount_point, "/" ))
-        queue_device_op( ADD_DOS_DEVICE, device, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, NULL, label_ptr, &scsi_info );
+        queue_device_op( ADD_DOS_DEVICE, device, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, serial_ptr, label_ptr, &scsi_info );
     else if (guid_ptr)
-        queue_device_op( ADD_VOLUME, device, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, NULL, label_ptr, &scsi_info );
+        queue_device_op( ADD_VOLUME, device, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, serial_ptr, label_ptr, &scsi_info );
 
 done:
     CFRelease( dict );

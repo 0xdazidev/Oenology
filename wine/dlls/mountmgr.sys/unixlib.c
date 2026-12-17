@@ -456,7 +456,7 @@ static NTSTATUS get_volume_dos_devices( void *args )
     for (i = 0; i < 26; i++)
     {
         path[strlen(path) - 2] = 'a' + i;
-        if (stat( path, &drive_st ) != -1 && drive_st.st_rdev == dev_st.st_rdev) *params->dosdev |= 1 << i;
+        if (stat( path, &drive_st ) != -1 && drive_st.st_dev == dev_st.st_dev) *params->dosdev |= 1 << i;
     }
     free( path );
     return STATUS_SUCCESS;

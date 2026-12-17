@@ -74,14 +74,14 @@ static const struct column col_bios[] =
     { L"Manufacturer",                   CIM_STRING|COL_FLAG_DYNAMIC },
     { L"Name",                           CIM_STRING },
     { L"ReleaseDate",                    CIM_DATETIME|COL_FLAG_DYNAMIC },
-    { L"SerialNumber",                   CIM_STRING },
+    { L"SerialNumber",                   CIM_STRING|COL_FLAG_DYNAMIC },
     { L"SMBIOSBIOSVersion",              CIM_STRING|COL_FLAG_DYNAMIC },
     { L"SMBIOSMajorVersion",             CIM_UINT16 },
     { L"SMBIOSMinorVersion",             CIM_UINT16 },
     { L"Status",                         CIM_STRING },
     { L"SystemBiosMajorVersion",         CIM_UINT8 },
     { L"SystemBiosMinorVersion",         CIM_UINT8 },
-    { L"Version",                        CIM_STRING|COL_FLAG_KEY },
+    { L"Version",                        CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
 };
 static const struct column col_cache_memory[] =
 {
@@ -145,14 +145,14 @@ static const struct column col_directory[] =
 };
 static const struct column col_diskdrive[] =
 {
-    { L"Caption",       CIM_STRING },
+    { L"Caption",       CIM_STRING|COL_FLAG_DYNAMIC },
     { L"DeviceId",      CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
     { L"Index",         CIM_UINT32 },
     { L"InterfaceType", CIM_STRING },
     { L"Manufacturer",  CIM_STRING },
     { L"MediaType",     CIM_STRING },
-    { L"Model",         CIM_STRING },
-    { L"PNPDeviceID",   CIM_STRING },
+    { L"Model",         CIM_STRING|COL_FLAG_DYNAMIC },
+    { L"PNPDeviceID",   CIM_STRING|COL_FLAG_DYNAMIC },
     { L"SerialNumber",  CIM_STRING|COL_FLAG_DYNAMIC },
     { L"Signature",     CIM_UINT32 },
     { L"Size",          CIM_UINT64 },
@@ -232,7 +232,7 @@ static const struct column col_msft_phys_disk[] =
     { L"DeviceId",                          CIM_STRING|COL_FLAG_DYNAMIC|COL_FLAG_KEY },
     { L"EnclosureNumber",                   CIM_UINT16 },
     { L"FirmwareVersion",                   CIM_STRING },
-    { L"FriendlyName",                      CIM_STRING },
+    { L"FriendlyName",                      CIM_STRING|COL_FLAG_DYNAMIC },
     { L"FruId",                             CIM_STRING },
     { L"HealthStatus",                      CIM_UINT16 },
     { L"IsIndicationEnabled",               CIM_BOOLEAN },
@@ -240,7 +240,7 @@ static const struct column col_msft_phys_disk[] =
     { L"LogicalSectorSize",                 CIM_UINT64 },
     { L"Manufacturer",                      CIM_STRING },
     { L"MediaType",                         CIM_UINT16 },
-    { L"Model",                             CIM_STRING },
+    { L"Model",                             CIM_STRING|COL_FLAG_DYNAMIC },
     { L"OperationalDetails",                CIM_STRING|CIM_FLAG_ARRAY },
     { L"OperationalStatus",                 CIM_UINT16|CIM_FLAG_ARRAY|COL_FLAG_DYNAMIC },
     { L"OtherCannotPoolReasonDescription",  CIM_STRING },
@@ -1791,6 +1791,32 @@ static BYTE get_bios_system_bios_minor_release( const char *buf, UINT len )
     else return 0xFF;
 }
 
+static WCHAR *get_bios_serialnumber( const char *buf, UINT len )
+{
+    WCHAR *ret = get_smbios_string( SMBIOS_TYPE_SYSTEM, 0, offsetof(struct smbios_system, serial), buf, len );
+    if (!ret) ret = get_smbios_string( SMBIOS_TYPE_BASEBOARD, 0, offsetof(struct smbios_baseboard, serial), buf, len );
+    if (!ret) ret = wcsdup( L"Serial number" );
+    return ret;
+}
+
+static WCHAR *get_bios_version( const char *buf, UINT len )
+{
+    WCHAR *vendor = get_smbios_string( SMBIOS_TYPE_BIOS, 0, offsetof(struct smbios_bios, vendor), buf, len );
+    WCHAR *ver = get_smbios_string( SMBIOS_TYPE_BIOS, 0, offsetof(struct smbios_bios, version), buf, len );
+    WCHAR *ret = NULL;
+
+    if (vendor && ver)
+    {
+        size_t n = wcslen( vendor ) + wcslen( ver ) + 4;
+        if ((ret = malloc( n * sizeof(WCHAR) )))
+            swprintf( ret, n, L"%s - %s", vendor, ver );
+    }
+    free( vendor );
+    free( ver );
+    if (!ret) ret = wcsdup( L"WINE   - 1" );
+    return ret;
+}
+
 static enum fill_status fill_bios( struct table *table, const struct expr *cond )
 {
     struct record_bios *rec;
@@ -1811,14 +1837,14 @@ static enum fill_status fill_bios( struct table *table, const struct expr *cond 
     rec->manufacturer           = get_bios_manufacturer( buf, len );
     rec->name                   = L"Default System BIOS";
     rec->releasedate            = get_bios_releasedate( buf, len );
-    rec->serialnumber           = L"Serial number";
+    rec->serialnumber           = get_bios_serialnumber( buf, len );
     rec->smbiosbiosversion      = get_bios_smbiosbiosversion( buf, len );
     rec->smbiosmajorversion     = get_bios_smbiosmajorversion( buf, len );
     rec->smbiosminorversion     = get_bios_smbiosminorversion( buf, len );
     rec->status                 = L"OK";
     rec->systembiosmajorversion = get_bios_system_bios_major_release( buf, len );
     rec->systembiosminorversion = get_bios_system_bios_minor_release( buf, len );
-    rec->version                = L"WINE   - 1";
+    rec->version                = get_bios_version( buf, len );
     if (!match_row( table, row, cond, &status )) free_row_values( table, row );
     else row++;
 
@@ -2660,14 +2686,34 @@ static UINT64 get_freespace( const WCHAR *dir, UINT64 *disksize )
     }
     return free.QuadPart;
 }
-static WCHAR *get_diskdrive_serialnumber( WCHAR letter )
+static void sanitize_pnp_token( char *dst, size_t dst_size, const char *src, const char *fallback )
 {
-    WCHAR *ret = NULL;
+    size_t i = 0;
+
+    if (!src || !src[0]) src = fallback;
+    while (*src && i + 1 < dst_size)
+    {
+        unsigned char c = (unsigned char)*src++;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+            dst[i++] = (char)toupper( c );
+        else if (c == ' ')
+            dst[i++] = '_';
+    }
+    if (!i && fallback)
+        lstrcpynA( dst, fallback, dst_size );
+    else dst[i] = 0;
+}
+
+static void get_diskdrive_storage_info( WCHAR letter, WCHAR **model_out, WCHAR **serial_out,
+                                        const WCHAR **iface_out, WCHAR **pnp_out )
+{
     STORAGE_DEVICE_DESCRIPTOR *desc;
     HANDLE handle = INVALID_HANDLE_VALUE;
     STORAGE_PROPERTY_QUERY query = {0};
     WCHAR drive[7];
     DWORD size;
+    WCHAR *model = NULL, *serial = NULL, *pnp = NULL;
+    const WCHAR *iface = L"IDE";
 
     swprintf( drive, ARRAY_SIZE(drive), L"\\\\.\\%c:", letter );
     handle = CreateFileW( drive, 0, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
@@ -2676,13 +2722,79 @@ static WCHAR *get_diskdrive_serialnumber( WCHAR letter )
     query.PropertyId = StorageDeviceProperty;
     query.QueryType  = PropertyStandardQuery;
 
-    size = sizeof(*desc) + 256;
+    size = sizeof(*desc) + 512;
     for (;;)
     {
         if (!(desc = malloc( size ))) break;
         if (DeviceIoControl( handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query), desc, size, NULL, NULL ))
         {
-            if (desc->SerialNumberOffset) ret = heap_strdupAW( (const char *)desc + desc->SerialNumberOffset );
+            if (desc->Size > size)
+            {
+                size = desc->Size;
+                free( desc );
+                continue;
+            }
+            {
+                const char *vendor = (desc->VendorIdOffset && desc->VendorIdOffset < size) ?
+                                     (const char *)desc + desc->VendorIdOffset : NULL;
+                const char *product = (desc->ProductIdOffset && desc->ProductIdOffset < size) ?
+                                      (const char *)desc + desc->ProductIdOffset : NULL;
+                const char *ser = (desc->SerialNumberOffset && desc->SerialNumberOffset < size) ?
+                                  (const char *)desc + desc->SerialNumberOffset : NULL;
+                char model_buf[256], pnp_buf[256], ven_tok[48], prod_tok[64], ser_tok[64];
+                const char *bus_prefix = "SCSI";
+
+                if (ser && ser[0]) serial = heap_strdupAW( ser );
+
+                if (vendor && vendor[0] && product && product[0])
+                {
+                    snprintf( model_buf, sizeof(model_buf), "%s %s", vendor, product );
+                    model = heap_strdupAW( model_buf );
+                }
+                else if (product && product[0])
+                {
+                    model = heap_strdupAW( product );
+                }
+                else if (vendor && vendor[0])
+                {
+                    model = heap_strdupAW( vendor );
+                }
+
+                switch (desc->BusType)
+                {
+                case BusTypeNvme:
+                    iface = L"NVMe";
+                    bus_prefix = "SCSI";
+                    break;
+                case BusTypeUsb:
+                    iface = L"USB";
+                    bus_prefix = "USBSTOR";
+                    break;
+                case BusTypeSata:
+                    iface = L"SATA";
+                    bus_prefix = "SCSI";
+                    break;
+                case BusTypeScsi:
+                case BusTypeSas:
+                    iface = L"SCSI";
+                    bus_prefix = "SCSI";
+                    break;
+                default:
+                    iface = L"IDE";
+                    bus_prefix = "IDE";
+                    break;
+                }
+
+                if ((vendor && vendor[0]) || (product && product[0]) || (ser && ser[0]))
+                {
+                    sanitize_pnp_token( ven_tok, sizeof(ven_tok), vendor, "DISK" );
+                    sanitize_pnp_token( prod_tok, sizeof(prod_tok), product, "DRIVE" );
+                    sanitize_pnp_token( ser_tok, sizeof(ser_tok), ser, "0" );
+                    snprintf( pnp_buf, sizeof(pnp_buf), "%s\\DISK&VEN_%s&PROD_%s\\%s",
+                              bus_prefix, ven_tok, prod_tok, ser_tok );
+                    pnp = heap_strdupAW( pnp_buf );
+                }
+            }
             free( desc );
             break;
         }
@@ -2693,8 +2805,10 @@ static WCHAR *get_diskdrive_serialnumber( WCHAR letter )
 
 done:
     if (handle != INVALID_HANDLE_VALUE) CloseHandle( handle );
-    if (!ret) ret = wcsdup( L"WINEHDISK" );
-    return ret;
+    *model_out  = model ? model : wcsdup( L"Wine Disk Drive" );
+    *serial_out = serial ? serial : wcsdup( L"WINEHDISK" );
+    *iface_out  = iface;
+    *pnp_out    = pnp ? pnp : wcsdup( L"IDE\\Disk\\VEN_WINE" );
 }
 
 static enum fill_status fill_diskdrive( struct table *table, const struct expr *cond )
@@ -2713,6 +2827,9 @@ static enum fill_status fill_diskdrive( struct table *table, const struct expr *
     {
         if (drives & (1 << i))
         {
+            WCHAR *model, *serial, *pnp;
+            const WCHAR *iface;
+
             root[0] = 'A' + i;
             type = GetDriveTypeW( root );
             if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE)
@@ -2720,17 +2837,19 @@ static enum fill_status fill_diskdrive( struct table *table, const struct expr *
 
             if (!resize_table( table, row + 1, sizeof(*rec) )) return FILL_STATUS_FAILED;
 
+            get_diskdrive_storage_info( root[0], &model, &serial, &iface, &pnp );
+
             rec = (struct record_diskdrive *)(table->data + offset);
-            rec->caption       = L"Wine Disk Drive";
+            rec->caption       = wcsdup( model );
             swprintf( device_id, ARRAY_SIZE( device_id ), fmtW, index );
             rec->device_id     = wcsdup( device_id );
             rec->index         = index++;
-            rec->interfacetype = L"IDE";
+            rec->interfacetype = iface;
             rec->manufacturer  = L"(Standard disk drives)";
             rec->mediatype     = (type == DRIVE_FIXED) ? L"Fixed hard disk" : L"Removable media";
-            rec->model         = L"Wine Disk Drive";
-            rec->pnpdevice_id  = L"IDE\\Disk\\VEN_WINE";
-            rec->serialnumber  = get_diskdrive_serialnumber( root[0] );
+            rec->model         = model;
+            rec->pnpdevice_id  = pnp;
+            rec->serialnumber  = serial;
             rec->signature     = 0;
             get_freespace( root, &size );
             rec->size          = size;
@@ -5099,6 +5218,9 @@ static enum fill_status fill_msft_phys_disk( struct table *table, const struct e
     {
         if (drives & (1 << i))
         {
+            WCHAR *model, *serial, *pnp;
+            const WCHAR *iface;
+
             root[0] = 'A' + i;
             type = GetDriveTypeW( root );
             if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;
@@ -5106,6 +5228,8 @@ static enum fill_status fill_msft_phys_disk( struct table *table, const struct e
             if (!resize_table( table, row + 1, sizeof(*rec) )) return FILL_STATUS_FAILED;
 
             get_freespace( root, &size );
+            get_diskdrive_storage_info( root[0], &model, &serial, &iface, &pnp );
+            free( pnp );
             rec = (struct record_msft_phys_disk *)(table->data + offset);
             rec->allocated_size         = size;
             rec->bus_type               = type == DRIVE_FIXED ? 17 /* NVME */: 1 /* USB */;
@@ -5113,15 +5237,15 @@ static enum fill_status fill_msft_phys_disk( struct table *table, const struct e
             swprintf( device_id, ARRAY_SIZE( device_id ), L"%d", index );
             rec->device_id              = wcsdup( device_id );
             rec->firmware_version       = L"1234";
-            rec->friendly_name          = L"Wine disk";
+            rec->friendly_name          = wcsdup( model );
             rec->health_status          = 0; /* Healthy */
             rec->logical_sector_size    = 512;
             rec->media_type             = 4; /* SSD */
-            rec->model                  = wcsdup( L"Wine disk" );
+            rec->model                  = model;
             rec->operational_status     = dup_array( &operational_status_array );
             rec->physical_location      = L"Integrated : Bus 0 : Device 0 : Function 0 : Adapter 0 : Port 0";
             rec->physical_sector_size   = 4096;
-            rec->serial_number          = get_diskdrive_serialnumber( root[0] );
+            rec->serial_number          = serial;
             rec->size                   = size;
             rec->supported_usages       = dup_array( &supported_usages_array );
             rec->unique_id              = wcsdup( rec->serial_number );

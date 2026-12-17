@@ -83,8 +83,12 @@ struct scsi_info
     enum scsi_device_type type;
     SCSI_ADDRESS          addr;
     UINT                  init_id;
+    UINT                  bus_type;
     char                  driver[64];
     char                  model[64];
+    char                  vendor[64];
+    char                  product[64];
+    char                  revision[32];
 };
 
 extern NTSTATUS add_volume( const char *udi, const char *device, const char *mount_point,
@@ -93,7 +97,7 @@ extern NTSTATUS add_volume( const char *udi, const char *device, const char *mou
 extern NTSTATUS remove_volume( const char *udi );
 extern NTSTATUS add_dos_device( int letter, const char *udi, const char *device,
                                 const char *mount_point, enum device_type type, const GUID *guid,
-                                const char *label, const struct scsi_info *info );
+                                const char *disk_serial, const char *label, const struct scsi_info *info );
 extern NTSTATUS remove_dos_device( int letter, const char *udi );
 extern NTSTATUS query_unix_drive( void *buff, SIZE_T insize, SIZE_T outsize,
                                   IO_STATUS_BLOCK *iosb );
