@@ -263,7 +263,10 @@ BOOL WINAPI GetBinaryTypeA( LPCSTR lpApplicationName, LPDWORD lpBinaryType )
 }
 
 #ifdef __x86_64__
-/* Candidate ACE/tpshell compatibility workaround, limited to Wuthering Waves. */
+/* Generic AntiCheatExpert (ACE) compatibility: detect processes belonging to
+ * ACE-protected games (Wuthering Waves, Silver Palace, Calabiyau, Delta Force,
+ * etc.) by known launcher/game names, loaded ACE modules, or an adjacent
+ * AntiCheatExpert directory next to the executable. */
 static BOOL is_wuthering_waves_process( void )
 {
     RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
@@ -277,24 +280,72 @@ static BOOL is_wuthering_waves_process( void )
            !_wcsicmp( name, L"Wuthering Waves.exe" );
 }
 
-static BOOL dispatcher_int3_override_enabled( void )
+static BOOL has_adjacent_ace_directory( void )
+{
+    RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
+    static const WCHAR ace_dir[] = L"AntiCheatExpert";
+    const WCHAR *path, *sep, *sep2;
+    WCHAR probe[MAX_PATH];
+    SIZE_T dir_len;
+    DWORD attrs;
+
+    if (!params || !(path = params->ImagePathName.Buffer)) return FALSE;
+    sep = wcsrchr( path, L'\\' );
+    sep2 = wcsrchr( path, L'/' );
+    if (sep2 && (!sep || sep2 > sep)) sep = sep2;
+    if (!sep) return FALSE;
+
+    dir_len = (SIZE_T)(sep - path) + 1;
+    if (dir_len + ARRAY_SIZE( ace_dir ) > ARRAY_SIZE( probe )) return FALSE;
+    memcpy( probe, path, dir_len * sizeof(WCHAR) );
+    memcpy( probe + dir_len, ace_dir, sizeof(ace_dir) );
+    attrs = GetFileAttributesW( probe );
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static BOOL is_ace_protected_process( void )
+{
+    if (is_wuthering_waves_process()) return TRUE;
+    if (GetModuleHandleW( L"ACE-Base64.dll" ) ||
+        GetModuleHandleW( L"ACE-DFS64.dll" ) ||
+        GetModuleHandleW( L"ACE-PBC-Game64.dll" ) ||
+        GetModuleHandleW( L"SGuardAgent64.dll" ))
+        return TRUE;
+    return has_adjacent_ace_directory();
+}
+
+static int dispatcher_int3_override_state( void )
 {
     WCHAR value_buffer[2];
+    DWORD len;
 
     /* GetEnvironmentVariableW is already a direct kernelbase import in the
      * Preview 27 module, so this preserves its import surface. */
-    return GetEnvironmentVariableW( L"WINE_WWACE_DISPATCHER_INT3", value_buffer,
-                                    ARRAY_SIZE(value_buffer) ) == 1 && value_buffer[0] == L'1';
+    len = GetEnvironmentVariableW( L"WINE_ACE_DISPATCHER_INT3", value_buffer, ARRAY_SIZE(value_buffer) );
+    if (len == 1)
+    {
+        if (value_buffer[0] == L'0') return 0;
+        if (value_buffer[0] == L'1') return 1;
+    }
+    len = GetEnvironmentVariableW( L"WINE_WWACE_DISPATCHER_INT3", value_buffer, ARRAY_SIZE(value_buffer) );
+    if (len == 1)
+    {
+        if (value_buffer[0] == L'0') return 0;
+        if (value_buffer[0] == L'1') return 1;
+    }
+    return -1;
 }
 
 static BOOL needs_wwace_dispatcher_int3( void )
 {
     static LONG cache = -1;
     LONG enabled, previous;
+    int override_state;
 
     if ((enabled = InterlockedCompareExchange( &cache, 0, 0 )) != -1) return enabled;
 
-    enabled = is_wuthering_waves_process() || dispatcher_int3_override_enabled();
+    override_state = dispatcher_int3_override_state();
+    enabled = (override_state != -1) ? override_state : is_ace_protected_process();
     previous = InterlockedCompareExchange( &cache, enabled, -1 );
     return previous == -1 ? enabled : previous;
 }
