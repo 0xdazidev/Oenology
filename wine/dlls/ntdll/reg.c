@@ -779,3 +779,45 @@ NTSTATUS WINAPI RtlWriteRegistryValue( ULONG RelativeTo, PCWSTR path, PCWSTR nam
 
     return status;
 }
+
+/******************************************************************************
+ *              NtCreateRegistryTransaction  (NTDLL.@)
+ */
+NTSTATUS WINAPI NtCreateRegistryTransaction( HANDLE *handle, ACCESS_MASK access,
+                                             OBJECT_ATTRIBUTES *attr, ULONG flags )
+{
+    FIXME( "(%p,%#lx,%p,%#lx) semi-stub\n", handle, access, attr, flags );
+    if (!handle) return STATUS_ACCESS_VIOLATION;
+    return NtCreateEvent( handle, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE );
+}
+
+/******************************************************************************
+ *              NtOpenRegistryTransaction  (NTDLL.@)
+ */
+NTSTATUS WINAPI NtOpenRegistryTransaction( HANDLE *handle, ACCESS_MASK access,
+                                           OBJECT_ATTRIBUTES *attr )
+{
+    FIXME( "(%p,%#lx,%p) semi-stub\n", handle, access, attr );
+    if (!handle) return STATUS_ACCESS_VIOLATION;
+    return NtCreateEvent( handle, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE );
+}
+
+/******************************************************************************
+ *              NtCommitRegistryTransaction  (NTDLL.@)
+ */
+NTSTATUS WINAPI NtCommitRegistryTransaction( HANDLE handle, ULONG flags )
+{
+    FIXME( "(%p,%#lx) semi-stub\n", handle, flags );
+    if (!handle) return STATUS_INVALID_HANDLE;
+    return STATUS_SUCCESS;
+}
+
+/******************************************************************************
+ *              NtRollbackRegistryTransaction  (NTDLL.@)
+ */
+NTSTATUS WINAPI NtRollbackRegistryTransaction( HANDLE handle, ULONG flags )
+{
+    FIXME( "(%p,%#lx) semi-stub\n", handle, flags );
+    if (!handle) return STATUS_INVALID_HANDLE;
+    return STATUS_SUCCESS;
+}

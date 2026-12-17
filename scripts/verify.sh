@@ -50,7 +50,7 @@ verify_modules() (
         done < <(/usr/bin/awk '/^  Name: .*\.(dll|exe|sys)$/ {print tolower($2)}' "$temp/headers")
         if [[ ! -f $reference ]]; then
             continue
-        elif [[ $name == ntoskrnl.exe || $name == hal.dll || $name == ndis.sys ]]; then
+        elif [[ $name == ntoskrnl.exe || $name == hal.dll || $name == ndis.sys || $name == ntdll.dll ]]; then
             pe_exports "$reference" 0 > "$temp/reference"
             pe_exports "$candidate" 0 > "$temp/candidate"
             [[ -z $(/usr/bin/comm -23 "$temp/reference" "$temp/candidate") ]] ||

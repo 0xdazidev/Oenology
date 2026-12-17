@@ -121,9 +121,9 @@ NTSTATUS WINAPI NtCreateKeyTransacted( HANDLE *key, ACCESS_MASK access, const OB
                                        ULONG index, const UNICODE_STRING *class, ULONG options,
                                        HANDLE transacted, ULONG *dispos )
 {
-    FIXME( "(%p,%s,%s,%x,%x,%p,%p)\n", attr->RootDirectory, debugstr_us(attr->ObjectName),
+    FIXME( "(%p,%s,%s,%x,%x,%p,%p) semi-stub\n", attr->RootDirectory, debugstr_us(attr->ObjectName),
            debugstr_us(class), options, access, transacted, key );
-    return STATUS_NOT_IMPLEMENTED;
+    return NtCreateKey( key, access, attr, index, class, options, dispos );
 }
 
 

@@ -13,10 +13,12 @@
     "mountmgr.sys/mountmgr.so:mountmgr.so"
   ],
   "pe_modules": [
+    "ntdll/x86_64-windows/ntdll.dll:ntdll.dll",
     "kernel32/x86_64-windows/kernel32.dll:kernel32.dll",
     "kernelbase/x86_64-windows/kernelbase.dll:kernelbase.dll",
     "iphlpapi/x86_64-windows/iphlpapi.dll:iphlpapi.dll",
     "powrprof/x86_64-windows/powrprof.dll:powrprof.dll",
+    "wbemprox/x86_64-windows/wbemprox.dll:wbemprox.dll",
     "ntoskrnl.exe/x86_64-windows/ntoskrnl.exe:ntoskrnl.exe",
     "hal/x86_64-windows/hal.dll:hal.dll",
     "ndis.sys/x86_64-windows/ndis.sys:ndis.sys",

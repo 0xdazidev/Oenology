@@ -4317,6 +4317,20 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
     case SystemCpuSetInformation:  /* 175 */
         return NtQuerySystemInformationEx(class, NULL, 0, info, size, ret_size);
 
+    case SystemKernelVaShadowInformation:  /* 196 */
+    {
+        ULONG kva_flags = 0;
+
+        len = sizeof(kva_flags);
+        if (size >= len)
+        {
+            if (!info) ret = STATUS_ACCESS_VIOLATION;
+            else memcpy( info, &kva_flags, len );
+        }
+        else ret = STATUS_INFO_LENGTH_MISMATCH;
+        break;
+    }
+
     case SystemLeapSecondInformation:  /* 206 */
     {
         SYSTEM_LEAP_SECOND_INFORMATION *leap = info;
