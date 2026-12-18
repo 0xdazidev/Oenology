@@ -1759,3 +1759,6 @@
 
 @ cdecl wine_ntoskrnl_main_loop(long)
 @ cdecl wine_enumerate_root_devices(wstr)
+
+# Append new exports to preserve existing ordinals.
+@ stdcall IoQueryFullDriverPath(ptr ptr)

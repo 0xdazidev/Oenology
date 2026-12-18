@@ -1542,6 +1542,30 @@ NTSTATUS WINAPI IoAllocateDriverObjectExtension( PDRIVER_OBJECT DriverObject,
 
 
 /***********************************************************************
+ *           IoQueryFullDriverPath  (NTOSKRNL.EXE.@)
+ */
+NTSTATUS WINAPI IoQueryFullDriverPath( DRIVER_OBJECT *driver, UNICODE_STRING *path )
+{
+    const LDR_DATA_TABLE_ENTRY *module = driver->DriverSection;
+    const UNICODE_STRING *name;
+    WCHAR *buffer;
+
+    if (!module) return STATUS_NOT_FOUND;
+    name = &module->FullDllName;
+    if (!name->Buffer || !name->Length) return STATUS_NOT_FOUND;
+    if (name->Length > USHRT_MAX - sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
+    if (!(buffer = ExAllocatePool( PagedPool, name->Length + sizeof(WCHAR) )))
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    memcpy( buffer, name->Buffer, name->Length );
+    buffer[name->Length / sizeof(WCHAR)] = 0;
+    path->Buffer = buffer;
+    path->Length = name->Length;
+    path->MaximumLength = name->Length + sizeof(WCHAR);
+    return STATUS_SUCCESS;
+}
+
+/***********************************************************************
  *           IoGetDriverObjectExtension  (NTOSKRNL.EXE.@)
  */
 PVOID WINAPI IoGetDriverObjectExtension( PDRIVER_OBJECT DriverObject,

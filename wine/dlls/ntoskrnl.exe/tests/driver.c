@@ -2728,6 +2728,24 @@ static void test_permanence(void)
     if (!status) ZwClose( handle );
 }
 
+static void test_driver_path(void)
+{
+    NTSTATUS (WINAPI *query_path)(DRIVER_OBJECT *, UNICODE_STRING *);
+    UNICODE_STRING path;
+    NTSTATUS status;
+
+    if (!(query_path = get_proc_address("IoQueryFullDriverPath")))
+    {
+        win_skip("IoQueryFullDriverPath is not available.\n");
+        return;
+    }
+    status = query_path(driver_obj, &path);
+    ok(!status, "Got status %#lx.\n", status);
+    if (status) return;
+    ok(path.Length && path.Length <= path.MaximumLength && path.Buffer, "Invalid driver path.\n");
+    if (path.Buffer) ExFreePool(path.Buffer);
+}
+
 static void test_driver_object_extension(void)
 {
     NTSTATUS (WINAPI *pIoAllocateDriverObjectExtension)(PDRIVER_OBJECT, PVOID, ULONG, PVOID *);
@@ -2934,6 +2952,7 @@ static NTSTATUS main_test(DEVICE_OBJECT *device, IRP *irp, IO_STACK_LOCATION *st
     test_dpc();
     test_process_memory(test_input);
     test_permanence();
+    test_driver_path();
     test_driver_object_extension();
     test_default_security();
     test_device_object();
