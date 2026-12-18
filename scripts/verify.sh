@@ -51,10 +51,12 @@ verify_modules() (
         if [[ ! -f $reference ]]; then
             continue
         elif [[ $name == ntoskrnl.exe || $name == hal.dll || $name == ndis.sys || $name == ntdll.dll ]]; then
-            pe_exports "$reference" 0 > "$temp/reference"
-            pe_exports "$candidate" 0 > "$temp/candidate"
+            local with_ordinal=0
+            if [[ $name == ntdll.dll ]]; then with_ordinal=1; fi
+            pe_exports "$reference" "$with_ordinal" > "$temp/reference"
+            pe_exports "$candidate" "$with_ordinal" > "$temp/candidate"
             [[ -z $(/usr/bin/comm -23 "$temp/reference" "$temp/candidate") ]] ||
-                die "$name has missing exports"
+                die "$name has missing exports or changed required ordinals"
         else
             pe_exports "$reference" 1 > "$temp/reference"
             pe_exports "$candidate" 1 > "$temp/candidate"

@@ -172,7 +172,6 @@
 @ stdcall -syscall=0x003e NtClearEvent(long)
 @ stdcall -syscall=0x000f NtClose(long)
 @ stdcall -syscall=0x003b NtCloseObjectAuditAlarm(ptr long long)
-@ stdcall NtCommitRegistryTransaction(long long)
 @ stdcall -syscall NtCommitTransaction(long long)
 # @ stub NtCompactKeys
 @ stdcall -syscall NtCompareObjects(ptr ptr)
@@ -203,7 +202,6 @@
 # @ stub NtCreateProcess
 @ stub -syscall=0x004d NtCreateProcessEx
 # @ stub NtCreateProfile
-@ stdcall NtCreateRegistryTransaction(ptr long ptr long)
 @ stdcall -syscall=0x004a NtCreateSection(ptr long ptr ptr long long long)
 @ stdcall -syscall NtCreateSectionEx(ptr long ptr ptr long long long ptr long)
 @ stdcall -syscall NtCreateSemaphore(ptr long ptr long long)
@@ -299,7 +297,6 @@
 @ stdcall -syscall=0x0026 NtOpenProcess(ptr long ptr ptr)
 @ stdcall -syscall NtOpenProcessToken(long long ptr)
 @ stdcall -syscall=0x0030 NtOpenProcessTokenEx(long long long ptr)
-@ stdcall NtOpenRegistryTransaction(ptr long ptr)
 @ stdcall -syscall=0x0037 NtOpenSection(ptr long ptr)
 @ stdcall -syscall NtOpenSemaphore(ptr long ptr)
 @ stdcall -syscall NtOpenSymbolicLinkObject (ptr long ptr)
@@ -387,7 +384,6 @@
 @ stdcall -syscall NtRestoreKey(long long long)
 @ stdcall -syscall NtResumeProcess(long)
 @ stdcall -syscall=0x0052 NtResumeThread(long ptr)
-@ stdcall NtRollbackRegistryTransaction(long long)
 @ stdcall -syscall NtRollbackTransaction(long long)
 @ stdcall -syscall NtSaveKey(long long)
 # @ stub NtSaveKeyEx
@@ -1260,7 +1256,6 @@
 @ stdcall -private ZwClearEvent(long) NtClearEvent
 @ stdcall -private ZwClose(long) NtClose
 @ stdcall -private ZwCloseObjectAuditAlarm(ptr long long) NtCloseObjectAuditAlarm
-@ stdcall -private ZwCommitRegistryTransaction(long long) NtCommitRegistryTransaction
 @ stdcall -private ZwCommitTransaction(long long) NtCommitTransaction
 # @ stub ZwCompactKeys
 @ stdcall -private ZwCompareObjects(ptr ptr) NtCompareObjects
@@ -1291,7 +1286,6 @@
 # @ stub ZwCreateProcess
 @ stdcall -private ZwCreateProcessEx() NtCreateProcessEx
 # @ stub ZwCreateProfile
-@ stdcall -private ZwCreateRegistryTransaction(ptr long ptr long) NtCreateRegistryTransaction
 @ stdcall -private ZwCreateSection(ptr long ptr ptr long long long) NtCreateSection
 @ stdcall -private ZwCreateSectionEx(ptr long ptr ptr long long long ptr long) NtCreateSectionEx
 @ stdcall -private ZwCreateSemaphore(ptr long ptr long long) NtCreateSemaphore
@@ -1385,7 +1379,6 @@
 @ stdcall -private ZwOpenProcess(ptr long ptr ptr) NtOpenProcess
 @ stdcall -private ZwOpenProcessToken(long long ptr) NtOpenProcessToken
 @ stdcall -private ZwOpenProcessTokenEx(long long long ptr) NtOpenProcessTokenEx
-@ stdcall -private ZwOpenRegistryTransaction(ptr long ptr) NtOpenRegistryTransaction
 @ stdcall -private ZwOpenSection(ptr long ptr) NtOpenSection
 @ stdcall -private ZwOpenSemaphore(ptr long ptr) NtOpenSemaphore
 @ stdcall -private ZwOpenSymbolicLinkObject (ptr long ptr) NtOpenSymbolicLinkObject
@@ -1473,7 +1466,6 @@
 @ stdcall -private ZwRestoreKey(long long long) NtRestoreKey
 @ stdcall -private ZwResumeProcess(long) NtResumeProcess
 @ stdcall -private ZwResumeThread(long ptr) NtResumeThread
-@ stdcall -private ZwRollbackRegistryTransaction(long long) NtRollbackRegistryTransaction
 @ stdcall -private ZwRollbackTransaction(long long) NtRollbackTransaction
 @ stdcall -private ZwSaveKey(long long) NtSaveKey
 # @ stub ZwSaveKeyEx
@@ -1803,3 +1795,13 @@
 
 # CW HACK 22435
 @ stdcall __wine_unix_call(int64 long ptr) __wine_unix_call_exported
+
+# Oenology additions (appended to preserve stock export ordinals)
+@ stdcall NtCommitRegistryTransaction(long long)
+@ stdcall NtCreateRegistryTransaction(ptr long ptr long)
+@ stdcall NtOpenRegistryTransaction(ptr long ptr)
+@ stdcall NtRollbackRegistryTransaction(long long)
+@ stdcall -private ZwCommitRegistryTransaction(long long) NtCommitRegistryTransaction
+@ stdcall -private ZwCreateRegistryTransaction(ptr long ptr long) NtCreateRegistryTransaction
+@ stdcall -private ZwOpenRegistryTransaction(ptr long ptr) NtOpenRegistryTransaction
+@ stdcall -private ZwRollbackRegistryTransaction(long long) NtRollbackRegistryTransaction
