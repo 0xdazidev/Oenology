@@ -62,6 +62,10 @@ install_app() (
     fi
     copy_modules 755 x86_64-unix "$unix_modules" "$staged"
     copy_modules 644 x86_64-windows "$pe_modules" "$staged"
+    # wineboot compares this timestamp with each prefix's .update-timestamp.
+    if [[ -f $staged/Contents/SharedSupport/CrossOver/share/wine/wine.inf ]]; then
+        /usr/bin/touch "$staged/Contents/SharedSupport/CrossOver/share/wine/wine.inf"
+    fi
     /usr/bin/codesign --force --sign - --timestamp=none --preserve-metadata=entitlements "$staged"
     /usr/bin/codesign --verify --deep --strict "$staged" ||
         die "The staged app did not verify. Choose a local output outside cloud-synced folders"
