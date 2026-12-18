@@ -121,6 +121,7 @@ static struct list volumes_list = LIST_INIT(volumes_list);
 static DRIVER_OBJECT *disk_driver;
 static DRIVER_OBJECT *serial_driver;
 static DRIVER_OBJECT *parallel_driver;
+static struct disk_device *harddisk0_device;
 
 static CRITICAL_SECTION device_section;
 static CRITICAL_SECTION_DEBUG critsect_debug =
@@ -736,6 +737,7 @@ static NTSTATUS create_disk_device( enum device_type type, struct disk_device **
 static void delete_disk_device( struct disk_device *device )
 {
     TRACE( "deleting device %s\n", debugstr_w(device->name.Buffer) );
+    if (device == harddisk0_device) harddisk0_device = NULL;
     if (device->symlink.Buffer)
     {
         IoDeleteSymbolicLink( &device->symlink );
@@ -953,6 +955,31 @@ static BOOL get_volume_device_info( struct volume *volume )
     return TRUE;
 }
 
+static void copy_disk_identity( struct disk_device *dst, const struct disk_device *src )
+{
+    if (src->disk_serial)
+    {
+        free( dst->disk_serial );
+        dst->disk_serial = strdup( src->disk_serial );
+    }
+    if (src->disk_vendor)
+    {
+        free( dst->disk_vendor );
+        dst->disk_vendor = strdup( src->disk_vendor );
+    }
+    if (src->disk_product)
+    {
+        free( dst->disk_product );
+        dst->disk_product = strdup( src->disk_product );
+    }
+    if (src->disk_revision)
+    {
+        free( dst->disk_revision );
+        dst->disk_revision = strdup( src->disk_revision );
+    }
+    if (src->bus_type) dst->bus_type = src->bus_type;
+}
+
 /* set disk serial and hardware properties for dos devices that reside on a given Unix device */
 static void set_dos_devices_disk_serial( struct volume *volume )
 {
@@ -965,6 +992,9 @@ static void set_dos_devices_disk_serial( struct volume *volume )
         !volume->unix_mount || MOUNTMGR_CALL( get_volume_dos_devices, &params ))
         return;
 
+    if ((devices & (1 << 2)) && harddisk0_device && harddisk0_device != src)
+        copy_disk_identity( harddisk0_device, src );
+
     LIST_FOR_EACH_ENTRY( drive, &drives_list, struct dos_drive, entry )
     {
         struct disk_device *dst = drive->volume->device;
@@ -972,29 +1002,7 @@ static void set_dos_devices_disk_serial( struct volume *volume )
         if (dst->unix_device) continue;
         /* copy hardware identity if drive resides on this Unix device */
         if (devices & (1 << drive->drive))
-        {
-            if (src->disk_serial)
-            {
-                free( dst->disk_serial );
-                dst->disk_serial = strdup( src->disk_serial );
-            }
-            if (src->disk_vendor)
-            {
-                free( dst->disk_vendor );
-                dst->disk_vendor = strdup( src->disk_vendor );
-            }
-            if (src->disk_product)
-            {
-                free( dst->disk_product );
-                dst->disk_product = strdup( src->disk_product );
-            }
-            if (src->disk_revision)
-            {
-                free( dst->disk_revision );
-                dst->disk_revision = strdup( src->disk_revision );
-            }
-            if (src->bus_type) dst->bus_type = src->bus_type;
-        }
+            copy_disk_identity( dst, src );
     }
 }
 
@@ -2334,7 +2342,8 @@ NTSTATUS WINAPI disk_driver_entry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
     driver->MajorFunction[IRP_MJ_QUERY_VOLUME_INFORMATION] = disk_query_volume;
 
     /* create a harddisk0 device that isn't assigned to any drive */
-    create_disk_device( DEVICE_HARDDISK, &device, NULL );
+    if (!create_disk_device( DEVICE_HARDDISK, &device, NULL ))
+        harddisk0_device = device;
 
     create_drive_devices();
 
