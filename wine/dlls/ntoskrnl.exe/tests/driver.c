@@ -565,6 +565,24 @@ static void test_current_thread(BOOL is_system)
 
     if (!is_system)
     {
+        PEPROCESS system = *pPsInitialSystemProcess, attached, owner, nested, restored;
+        KAPC_STATE outer, inner;
+        HANDLE owner_id;
+
+        KeStackAttachProcess((PKPROCESS)system, &outer);
+        attached = PsGetCurrentProcess();
+        owner = PsGetThreadProcess(thread);
+        owner_id = PsGetCurrentProcessId();
+        KeStackAttachProcess((PKPROCESS)current, &inner);
+        nested = IoGetCurrentProcess();
+        KeUnstackDetachProcess(&inner);
+        restored = IoGetCurrentProcess();
+        KeUnstackDetachProcess(&outer);
+
+        ok(attached == system && restored == system, "Unexpected attached processes %p, %p.\n", attached, restored);
+        ok(owner == current && owner_id == PsGetProcessId(current), "Thread owner changed.\n");
+        ok(nested == current && IoGetCurrentProcess() == current, "Unexpected process after nested attach.\n");
+
         ok(create_caller_thread == KeGetCurrentThread(), "thread is not create caller thread\n");
         ok(create_irp_thread == (PETHREAD)KeGetCurrentThread(), "thread of create request is not current thread\n");
     }

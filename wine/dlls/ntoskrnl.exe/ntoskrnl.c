@@ -3240,7 +3240,7 @@ POBJECT_TYPE PsProcessType = &process_type;
  */
 PEPROCESS WINAPI IoGetCurrentProcess(void)
 {
-    return KeGetCurrentThread()->process;
+    return KeGetCurrentThread()->apc_process;
 }
 
 /***********************************************************************
@@ -3410,6 +3410,7 @@ static void *create_thread_object( HANDLE handle )
         if (thread->id.UniqueProcess == ULongToHandle( GetCurrentProcessId() ))
             thread->id.UniqueProcess = (HANDLE)4;
     }
+    thread->apc_process = thread->process;
 #ifdef __x86_64__
     NtQueryInformationThread( handle, ThreadQuerySetWin32StartAddress,
                               &ethread->start_address, sizeof(ethread->start_address), NULL );
@@ -4878,8 +4879,7 @@ HANDLE WINAPI PsGetCurrentProcessId(void)
 /***********************************************************************
  *           PsGetCurrentThreadProcess   (NTOSKRNL.EXE.@)
  *
- * Wine never attaches a thread to another process, so the thread's own
- * process is also the current one.
+ * The thread owner is independent of the current APC process.
  */
 PEPROCESS WINAPI PsGetCurrentThreadProcess(void)
 {
@@ -7897,12 +7897,21 @@ void * WINAPI PsGetProcessSectionBaseAddress(PEPROCESS process)
 
 void WINAPI KeStackAttachProcess(KPROCESS *process, KAPC_STATE *apc_state)
 {
-    FIXME("process %p, apc_state %p stub.\n", process, apc_state);
+    PKTHREAD thread = KeGetCurrentThread();
+
+    TRACE("process %p, apc_state %p.\n", process, apc_state);
+    /* Track the process for kernel queries. The host address space is unchanged. */
+    memset( apc_state, 0, sizeof(*apc_state) );
+    InitializeListHead( &apc_state->ApcListHead[0] );
+    InitializeListHead( &apc_state->ApcListHead[1] );
+    apc_state->Process = (KPROCESS *)thread->apc_process;
+    thread->apc_process = (PEPROCESS)process;
 }
 
 void WINAPI KeUnstackDetachProcess(KAPC_STATE *apc_state)
 {
-    FIXME("apc_state %p stub.\n", apc_state);
+    TRACE("apc_state %p.\n", apc_state);
+    KeGetCurrentThread()->apc_process = (PEPROCESS)apc_state->Process;
 }
 
 NTSTATUS WINAPI KeCapturePersistentThreadState(CONTEXT *context, PKTHREAD thread, ULONG code,
